@@ -9,6 +9,7 @@ from hashlib import sha256
 from contextlib import contextmanager
 from pathlib import Path
 from time import perf_counter, time
+from threading import Event, Thread
 from uuid import uuid4
 import json
 import os
@@ -79,21 +80,37 @@ class SpatialAgentStore:
             raise ValueError('Invalid immutable M3 source digest')
         return self.blob_dir/(digest+'.zip')
 
-    def _store_blob(self,raw,digest):
-        path=self._source_path(digest)
-        if not path.exists():
-            flags=os.O_CREAT|os.O_EXCL|os.O_WRONLY
+    def _store_content_addressed(self,path:Path,raw:bytes,digest:str):
+        if sha256(raw).hexdigest()!=digest:
+            raise ValueError('Input bytes do not match the declared content digest')
+        if path.exists() and sha256(path.read_bytes()).hexdigest()==digest:
+            return
+        # Write to a unique temporary file, fsync it, then atomically replace
+        # the final content-addressed path. A process crash cannot leave a
+        # truncated final blob that permanently blocks an idempotent retry.
+        temporary=path.with_name('.'+path.name+'.'+uuid4().hex+'.tmp')
+        handle=os.open(temporary,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600)
+        try:
+            with os.fdopen(handle,'wb') as out:
+                out.write(raw)
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(temporary,path)
             try:
-                handle=os.open(path,flags,0o600)
-            except FileExistsError:
+                directory_fd=os.open(path.parent,os.O_RDONLY)
+                try:os.fsync(directory_fd)
+                finally:os.close(directory_fd)
+            except OSError:
+                # Some platforms/filesystems do not support directory fsync.
                 pass
-            else:
-                with os.fdopen(handle,'wb') as out:
-                    out.write(raw)
-                    out.flush()
-                    os.fsync(out.fileno())
+        finally:
+            if temporary.exists():
+                temporary.unlink()
         if sha256(path.read_bytes()).hexdigest()!=digest:
-            raise ValueError('Content-addressed M3 source file was modified')
+            raise ValueError('Content-addressed M3 source file failed post-write verification')
+
+    def _store_blob(self,raw,digest):
+        self._store_content_addressed(self._source_path(digest),raw,digest)
 
     def load_blob(self,run):
         raw=self._source_path(run['bundleSha256']).read_bytes()
@@ -273,14 +290,7 @@ class SpatialAgentStore:
                               study.frame.topology.project_id,raw_independent)
         source_digest=report['independentSourceSha256']
         path=self.blob_dir/(source_digest+'.json')
-        if not path.exists():
-            try:fd=os.open(path,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600)
-            except FileExistsError:pass
-            else:
-                with os.fdopen(fd,'wb') as f:
-                    f.write(raw_independent);f.flush();os.fsync(f.fileno())
-        if sha256(path.read_bytes()).hexdigest()!=source_digest:
-            raise ValueError('M7 independent evidence was modified on disk')
+        self._store_content_addressed(path,raw_independent,source_digest)
         with self.connection() as db:
             db.execute('BEGIN IMMEDIATE')
             db.execute('''INSERT OR IGNORE INTO m3_node_reviews
@@ -354,14 +364,7 @@ class SpatialAgentStore:
         report=func(study,row['result'],raw_archive,row['resultSha256'],run['bundleSha256'])
         digest=sha256(raw_archive).hexdigest()
         path=self.blob_dir/(digest+'.review.zip')
-        if not path.exists():
-            try:fd=os.open(path,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600)
-            except FileExistsError:pass
-            else:
-                with os.fdopen(fd,'wb') as f:
-                    f.write(raw_archive);f.flush();os.fsync(f.fileno())
-        if sha256(path.read_bytes()).hexdigest()!=digest:
-            raise ValueError('Review archive on disk has changed')
+        self._store_content_addressed(path,raw_archive,digest)
         with self.connection() as db:
             db.execute('BEGIN IMMEDIATE')
             db.execute('''INSERT OR IGNORE INTO m3_method_reviews
@@ -391,19 +394,50 @@ class SpatialAgentStore:
 
 
 class SpatialAgentRuntime:
-    def __init__(self,store=None):
+    def __init__(self,store=None,*,lease_seconds=600,heartbeat_interval_seconds=30):
+        if lease_seconds<=0 or heartbeat_interval_seconds<=0 or heartbeat_interval_seconds>=lease_seconds:
+            raise ValueError('M3 lease and heartbeat intervals must be positive and heartbeat must be shorter than the lease')
         self.store=store or SpatialAgentStore()
+        self.lease_seconds=float(lease_seconds)
+        self.heartbeat_interval_seconds=float(heartbeat_interval_seconds)
 
     def process_one(self,run_id=None):
         owner='m3-'+uuid4().hex
-        run=self.store.claim(owner,run_id)
+        run=self.store.claim(owner,run_id,lease_seconds=self.lease_seconds)
         if run is None:return None
+        stop_heartbeat=Event()
+        lease_lost=Event()
+
+        def renew_lease():
+            consecutive_errors=0
+            while not stop_heartbeat.wait(self.heartbeat_interval_seconds):
+                try:
+                    alive=self.store.heartbeat(run['id'],owner,run['attempt'],
+                                               lease_seconds=self.lease_seconds)
+                except Exception:
+                    consecutive_errors+=1
+                    if consecutive_errors>=3:
+                        lease_lost.set()
+                        return
+                    continue
+                if not alive:
+                    lease_lost.set()
+                    return
+                consecutive_errors=0
+
+        heartbeat_thread=Thread(target=renew_lease,
+            name='m3-lease-'+run['id'][:12],daemon=True)
+        heartbeat_thread.start()
         try:
             study,audit=self.store.load_blob(run)
             candidates=physical_candidates(study,run['optimizer'])
             if run['nextIndex']>=len(candidates) or run['nextIndex']>=run['maxEvaluations']:
+                if lease_lost.is_set():
+                    raise ConflictError('M3 worker lease was lost before finalization')
                 return self.store.finalize(run,owner,'candidate_budget_reached')
             if run['elapsedComputeSeconds']>=run['maxRuntimeSeconds']:
+                if lease_lost.is_set():
+                    raise ConflictError('M3 worker lease was lost before finalization')
                 return self.store.finalize(run,owner,'time_budget_reached_before_next_candidate')
             cand=candidates[run['nextIndex']]
             start=perf_counter()
@@ -413,8 +447,13 @@ class SpatialAgentRuntime:
                 result={'candidateId':cand['candidateId'],'status':'blocked','reason':str(exc),
                     'engineeringQualified':False,'formalConstructionIssue':False}
             elapsed=perf_counter()-start
+            if lease_lost.is_set():
+                raise ConflictError('M3 worker lease was lost during candidate calculation')
             return self.store.commit_candidate(run,owner,result,elapsed,
                         done=run['nextIndex']+1>=len(candidates),reason='candidate_budget_reached')
         except Exception as exc:
             self.store.fail(run,owner,exc)
             raise
+        finally:
+            stop_heartbeat.set()
+            heartbeat_thread.join(timeout=max(1.0,self.heartbeat_interval_seconds*2))
