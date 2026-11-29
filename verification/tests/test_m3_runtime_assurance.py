@@ -140,8 +140,7 @@ def _synthetic_study_payload(*, project_id: str, pressure_kpa: float) -> tuple[d
     return study_payload, source_files
 
 
-def make_physical_bundle(*, project_id: str = "M3-SYNTH-001", pressure_kpa: float = 5.0) -> bytes:
-    payload, sources = _synthetic_study_payload(project_id=project_id, pressure_kpa=pressure_kpa)
+def _bundle_from_payload(payload: dict, sources: dict[str, bytes]) -> bytes:
     study = M3PhysicalStudy.model_validate(payload)
     study_bytes = _canonical(study.model_dump(mode="json", by_alias=True))
     buffer = BytesIO()
@@ -150,6 +149,44 @@ def make_physical_bundle(*, project_id: str = "M3-SYNTH-001", pressure_kpa: floa
         for name, raw in sorted(sources.items()):
             archive.writestr(name, raw)
     return buffer.getvalue()
+
+
+def _add_contact(payload, sources, *, face: int, side: str, top: float, bottom: float,
+                 stiffness: float = 100_000.0, gap: float = 0.0):
+    project_id = payload["frame"]["topology"]["project_id"]
+    record = {
+        "schemaVersion": "pitguard.m3-physical-source/1",
+        "projectId": project_id,
+        "stageId": "S1",
+        "faceIndex": face,
+        "coordinateDatum": "project_local_z_m",
+        "evidenceLevel": "synthetic_benchmark",
+        "methodReference": "Synthetic layered soil contact profile",
+        "kind": "unilateral_soil_contact",
+        "side": side,
+        "zTopM": float(top),
+        "zBottomM": float(bottom),
+        "stiffnessKnM3": float(stiffness),
+        "gapMm": float(gap),
+    }
+    raw = _canonical(record)
+    digest = sha256(raw).hexdigest()
+    sources[f"sources/{digest}.json"] = raw
+    payload["boundary"]["stages"][0]["contacts"].append({
+        "face_index": face,
+        "side": side,
+        "z_top_m": float(top),
+        "z_bottom_m": float(bottom),
+        "stiffness_kn_m3": float(stiffness),
+        "gap_mm": float(gap),
+        "source_sha256": digest,
+        "method_reference": "Synthetic layered soil contact profile",
+    })
+
+
+def make_physical_bundle(*, project_id: str = "M3-SYNTH-001", pressure_kpa: float = 5.0) -> bytes:
+    payload, sources = _synthetic_study_payload(project_id=project_id, pressure_kpa=pressure_kpa)
+    return _bundle_from_payload(payload, sources)
 
 
 def _rewrite_zip(raw: bytes, mutate) -> bytes:
@@ -231,6 +268,27 @@ def test_physical_bundle_rejects_non_monotone_pressure_profile():
         {"z_m": 0.0, "pressure_kpa": 5.0},
     ]
     with pytest.raises(ValidationError):
+        M3PhysicalStudy.model_validate(payload)
+
+
+def test_physical_bundle_accepts_layered_non_overlapping_contact_segments():
+    payload, sources = _synthetic_study_payload(project_id="M3-LAYERED-001", pressure_kpa=5.0)
+    _add_contact(payload, sources, face=0, side="outside", top=0.0, bottom=-5.0, stiffness=80_000.0)
+    _add_contact(payload, sources, face=0, side="outside", top=-5.0, bottom=-13.0, stiffness=160_000.0)
+
+    study, audit = read_physical_bundle(_bundle_from_payload(payload, sources))
+
+    assert len(study.boundary.stages[0].contacts) == 2
+    assert audit["sourceCount"] == 6
+    assert len(audit["verifiedSources"]) == 6
+
+
+def test_physical_bundle_rejects_overlapping_contact_segments():
+    payload, sources = _synthetic_study_payload(project_id="M3-LAYERED-002", pressure_kpa=5.0)
+    _add_contact(payload, sources, face=0, side="outside", top=0.0, bottom=-5.0)
+    _add_contact(payload, sources, face=0, side="outside", top=-4.0, bottom=-13.0)
+
+    with pytest.raises(ValidationError, match="Overlapping soil contact segments"):
         M3PhysicalStudy.model_validate(payload)
 
 

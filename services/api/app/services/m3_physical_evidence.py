@@ -97,19 +97,24 @@ class M3PhysicalStudy(Strict):
             for profile in profiles:
                 if abs(profile.samples[0].z_m - base.crown_z_m) > 1e-7 or abs(profile.samples[-1].z_m - base.toe_z_m) > 1e-7:
                     raise ValueError('Pressure profile must cover full crown-to-toe depth')
-            seen = set()
+            contact_intervals = {}
             excavation_bottom_z = base.crown_z_m - stage_by_id[stage.stage_id].excavation_depth_m
             for contact in stage.contacts:
                 key = (contact.face_index, contact.side)
-                if key in seen:
-                    raise ValueError('Duplicate soil contact for face and side')
-                seen.add(key)
                 if contact.face_index not in original_faces:
                     raise ValueError('Soil contact references unknown face')
                 if contact.z_top_m > base.crown_z_m + 1e-7 or contact.z_bottom_m < base.toe_z_m - 1e-7:
                     raise ValueError('Soil contact is outside wall extent')
                 if contact.side == 'inside' and contact.z_top_m > excavation_bottom_z + 1e-7:
                     raise ValueError('Inside soil spring may not extend above the excavated bottom')
+                contact_intervals.setdefault(key, []).append((contact.z_top_m, contact.z_bottom_m))
+            # Layered soil is represented by multiple non-overlapping intervals
+            # for the same face/side. Overlap would double-count spring stiffness.
+            for key, intervals in contact_intervals.items():
+                ordered = sorted(intervals, key=lambda item: item[0], reverse=True)
+                for previous, current in zip(ordered, ordered[1:]):
+                    if current[0] > previous[1] + 1e-7:
+                        raise ValueError('Overlapping soil contact segments for face and side')
         return self
 
 
