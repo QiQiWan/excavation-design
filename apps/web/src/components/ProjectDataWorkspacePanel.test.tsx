@@ -12,8 +12,8 @@ const project = {
 it('loads only storage health initially and defers the artifact manifest until expanded', async () => {
   const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
     const url = String(input);
-    if (url.includes('/storage-health')) return new Response(JSON.stringify({ workspaceBytes: 1024, workspaceLimitBytes: 4096, payloadBytes: 2048, apiFullLoadLimitBytes: 8192, fullLoadAllowed: true, workspaceLoadAllowed: true }), { status: 200 });
-    if (url.includes('/artifacts')) return new Response(JSON.stringify({ projectId: project.id, artifactCount: 1, storedBytes: 128, logicalBytes: 512, artifacts: [{ artifactId: 'a1', kind: 'calculation-stage-results', storedBytes: 128, logicalBytes: 512 }] }), { status: 200 });
+    if (url.includes('/storage-health')) return new Response(JSON.stringify({ workspaceBytes: 1024, workspaceLimitBytes: 4096, payloadBytes: 2048, apiFullLoadLimitBytes: 8192, fullLoadAllowed: true, workspaceLoadAllowed: true }), { status: 200 , headers: { 'Content-Type': 'application/json' }});
+    if (url.includes('/artifacts')) return new Response(JSON.stringify({ projectId: project.id, artifactCount: 1, storedBytes: 128, logicalBytes: 512, artifacts: [{ artifactId: 'a1', kind: 'calculation-stage-results', storedBytes: 128, logicalBytes: 512 }] }), { status: 200 , headers: { 'Content-Type': 'application/json' }});
     throw new Error(`unexpected URL ${url}`);
   });
   vi.stubGlobal('fetch', fetchMock);
