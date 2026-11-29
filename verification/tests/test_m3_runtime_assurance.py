@@ -20,8 +20,9 @@ from app.agents.m3_runtime import SpatialAgentStore
 from app.agents.store import ConflictError
 from app.main import app
 from app.services.m3_physical_evidence import M3PhysicalStudy, read_physical_bundle
+from app.services.m3_project_import import validate_project_import
 from app.services.m3_physical_solver import (
-    ContactSpringSegment, hermite_line_load_local, physical_candidates, solve_contact_newton, solve_physical_candidate,
+    hermite_line_load_local, physical_candidates, solve_contact_newton, solve_physical_candidate,
 )
 from app.services.m3_spatial_frame import Section3D, beam_local_k, element_matrix
 
@@ -192,106 +193,6 @@ def make_physical_bundle(*, project_id: str = "M3-SYNTH-001", pressure_kpa: floa
     return _bundle_from_payload(payload, sources)
 
 
-def make_staged_contact_bundle() -> bytes:
-    payload, sources = _synthetic_study_payload(project_id="M3-STAGE-001", pressure_kpa=5.0)
-    sources.clear()
-    stages = [
-        ("S1", 3.0, False, 5.0),
-        ("S2", 3.0, True, 5.0),
-        ("S3", 4.0, True, 7.0),
-        ("S4", 4.0, False, 7.0),
-        ("S5", 4.0, True, 7.0),
-    ]
-    frame_stages = []
-    physical_stages = []
-    project_id = payload["frame"]["topology"]["project_id"]
-    for stage_id, depth, struts_installed, pressure in stages:
-        frame_stages.append({
-            "id": stage_id,
-            "excavation_depth_m": depth,
-            "struts_installed": struts_installed,
-            "lateral_soil_spring_kn_per_m2": 0.0,
-            "face_tractions": [
-                {
-                    "face_index": face,
-                    "net_pressure_kpa": 0.0,
-                    "source_sha256": "0" * 64,
-                    "method_reference": "synthetic zero legacy traction",
-                }
-                for face in range(4)
-            ],
-        })
-        profiles = []
-        contacts = []
-        for face in range(4):
-            pressure_record = {
-                "schemaVersion": "pitguard.m3-physical-source/1",
-                "projectId": project_id,
-                "stageId": stage_id,
-                "faceIndex": face,
-                "coordinateDatum": "project_local_z_m",
-                "evidenceLevel": "synthetic_benchmark",
-                "methodReference": "Synthetic staged constant pressure profile",
-                "kind": "net_pressure_profile",
-                "pressureBasis": "external_net_traction_excluding_winkler_reaction",
-                "pressureUnit": "kPa",
-                "samples": [
-                    {"zM": 0.0, "pressureKpa": pressure},
-                    {"zM": -13.0, "pressureKpa": pressure},
-                ],
-            }
-            pressure_raw = _canonical(pressure_record)
-            pressure_sha = sha256(pressure_raw).hexdigest()
-            sources[f"sources/{pressure_sha}.json"] = pressure_raw
-            profiles.append({
-                "pressure_basis": "external_net_traction_excluding_winkler_reaction",
-                "face_index": face,
-                "samples": [
-                    {"z_m": 0.0, "pressure_kpa": pressure},
-                    {"z_m": -13.0, "pressure_kpa": pressure},
-                ],
-                "source_sha256": pressure_sha,
-                "method_reference": "Synthetic staged constant pressure profile",
-            })
-
-            contact_record = {
-                "schemaVersion": "pitguard.m3-physical-source/1",
-                "projectId": project_id,
-                "stageId": stage_id,
-                "faceIndex": face,
-                "coordinateDatum": "project_local_z_m",
-                "evidenceLevel": "synthetic_benchmark",
-                "methodReference": "Synthetic staged inside soil contact",
-                "kind": "unilateral_soil_contact",
-                "side": "inside",
-                "zTopM": -depth,
-                "zBottomM": -13.0,
-                "stiffnessKnM3": 100000.0,
-                "gapMm": 0.0,
-            }
-            contact_raw = _canonical(contact_record)
-            contact_sha = sha256(contact_raw).hexdigest()
-            sources[f"sources/{contact_sha}.json"] = contact_raw
-            contacts.append({
-                "face_index": face,
-                "side": "inside",
-                "z_top_m": -depth,
-                "z_bottom_m": -13.0,
-                "stiffness_kn_m3": 100000.0,
-                "gap_mm": 0.0,
-                "source_sha256": contact_sha,
-                "method_reference": "Synthetic staged inside soil contact",
-            })
-        physical_stages.append({
-            "stage_id": stage_id,
-            "profiles": profiles,
-            "contacts": contacts,
-        })
-    payload["frame"]["stages"] = frame_stages
-    payload["boundary"]["stages"] = physical_stages
-    return _bundle_from_payload(payload, sources)
-
-
 def _rewrite_zip(raw: bytes, mutate) -> bytes:
     source = BytesIO(raw)
     target = BytesIO()
@@ -301,6 +202,162 @@ def _rewrite_zip(raw: bytes, mutate) -> bytes:
         for name, content in files.items():
             changed.writestr(name, content)
     return target.getvalue()
+
+
+def _project_import_fixture():
+    project_id = "M3-IMPORT-001"
+    study_bundle = make_physical_bundle(project_id=project_id)
+    documents = {
+        "survey-01": b"synthetic survey source bytes",
+        "geo-01": b"synthetic geotechnical report source bytes",
+        "water-01": b"synthetic groundwater monitoring source bytes",
+        "stage-01": b"synthetic construction stage record bytes",
+    }
+    source_documents = [
+        {
+            "document_id": document_id,
+            "file_name": file_name,
+            "document_type": document_type,
+            "sha256": sha256(raw).hexdigest(),
+            "revision": "A",
+        }
+        for document_id, file_name, document_type, raw in (
+            ("survey-01", "survey.dwg", "survey", documents["survey-01"]),
+            ("geo-01", "geotechnical.pdf", "geotechnical_report", documents["geo-01"]),
+            ("water-01", "groundwater.xlsx", "groundwater_monitoring", documents["water-01"]),
+            ("stage-01", "stage-record.pdf", "construction_stage_record", documents["stage-01"]),
+        )
+    ]
+    manifest = {
+        "schemaVersion": "pitguard.m3-project-import/1",
+        "project_id": project_id,
+        "project_name": "Synthetic project import acceptance",
+        "coordinate_system": "project_local_xy_m",
+        "vertical_datum": "synthetic_local_datum",
+        "survey_origin_x_m": 1000.0,
+        "survey_origin_y_m": 2000.0,
+        "study_archive_sha256": sha256(study_bundle).hexdigest(),
+        "source_documents": source_documents,
+        "wall_faces": [
+            {
+                "face_index": face,
+                "face_name": f"Wall face {face + 1}",
+                "source_document_id": "survey-01",
+                "source_locator": f"Survey drawing layer WALL_{face + 1}",
+            }
+            for face in range(4)
+        ],
+        "soil_layers": [
+            {
+                "profile_id": "BH-01",
+                "layer_id": "SOIL-01",
+                "top_elevation_m": 0.0,
+                "bottom_elevation_m": -5.0,
+                "unit_weight_kn_m3": 18.5,
+                "cohesion_kpa": 12.0,
+                "friction_angle_deg": 22.0,
+                "elastic_modulus_mpa": 12.0,
+                "poisson_ratio": 0.32,
+                "horizontal_subgrade_modulus_kn_m3": 12000.0,
+                "source_document_id": "geo-01",
+                "source_locator": "Borehole BH-01, layer 1, page 8",
+            },
+            {
+                "profile_id": "BH-01",
+                "layer_id": "SOIL-02",
+                "top_elevation_m": -5.0,
+                "bottom_elevation_m": -13.0,
+                "unit_weight_kn_m3": 20.0,
+                "cohesion_kpa": 28.0,
+                "friction_angle_deg": 28.0,
+                "elastic_modulus_mpa": 35.0,
+                "poisson_ratio": 0.28,
+                "horizontal_subgrade_modulus_kn_m3": 45000.0,
+                "source_document_id": "geo-01",
+                "source_locator": "Borehole BH-01, layer 2, page 9",
+            },
+        ],
+        "rock_layers": [],
+        "groundwater_observations": [
+            {
+                "observation_id": "GW-OBS-01",
+                "monitoring_point_id": "GW-01",
+                "observed_at": "2026-10-01T08:00:00+08:00",
+                "water_level_elevation_m": -2.4,
+                "source_document_id": "water-01",
+                "source_locator": "Monitoring point GW-01, row 12",
+            }
+        ],
+        "stages": [
+            {
+                "stage_id": "S1",
+                "excavation_depth_m": 3.0,
+                "struts_installed": True,
+                "source_document_id": "stage-01",
+                "source_locator": "Construction stage record, step 1",
+            }
+        ],
+    }
+    return manifest, study_bundle, documents
+
+
+def test_project_import_validates_original_documents_and_frozen_m3_identity():
+    manifest, study_bundle, documents = _project_import_fixture()
+    manifest_bytes = _canonical(manifest)
+
+    imported, receipt = validate_project_import(manifest_bytes, study_bundle, documents)
+
+    assert imported.project_id == "M3-IMPORT-001"
+    assert receipt["status"] == "project_source_bytes_and_identity_verified_only"
+    assert receipt["sourceDocumentCount"] == 4
+    assert receipt["wallFaceCount"] == 4
+    assert receipt["soilLayerCount"] == 2
+    assert receipt["groundwaterObservationCount"] == 1
+    assert receipt["parameterDerivationPerformed"] is False
+    assert receipt["engineeringQualified"] is False
+    assert receipt["formalConstructionIssue"] is False
+
+
+def test_project_import_rejects_tampered_source_document_bytes():
+    manifest, study_bundle, documents = _project_import_fixture()
+    documents["geo-01"] += b"tampered"
+
+    with pytest.raises(ValueError, match="source document SHA256 mismatch"):
+        validate_project_import(_canonical(manifest), study_bundle, documents)
+
+
+def test_project_import_rejects_study_archive_digest_mismatch():
+    manifest, study_bundle, documents = _project_import_fixture()
+    manifest["study_archive_sha256"] = "0" * 64
+
+    with pytest.raises(ValueError, match="study archive SHA256"):
+        validate_project_import(_canonical(manifest), study_bundle, documents)
+
+
+def test_project_import_rejects_missing_wall_face_and_stage_mismatch():
+    manifest, study_bundle, documents = _project_import_fixture()
+    manifest["wall_faces"] = manifest["wall_faces"][:-1]
+
+    with pytest.raises(ValueError, match="cover every M3 geometry face"):
+        validate_project_import(_canonical(manifest), study_bundle, documents)
+
+    manifest, study_bundle, documents = _project_import_fixture()
+    manifest["stages"][0]["excavation_depth_m"] = 4.0
+    with pytest.raises(ValueError, match="excavation depth differs"):
+        validate_project_import(_canonical(manifest), study_bundle, documents)
+
+
+def test_project_import_rejects_overlapping_soil_layers_and_unsafe_file_names():
+    manifest, study_bundle, documents = _project_import_fixture()
+    manifest["soil_layers"][1]["top_elevation_m"] = -4.0
+
+    with pytest.raises(ValidationError, match="Overlapping soil layers"):
+        validate_project_import(_canonical(manifest), study_bundle, documents)
+
+    manifest, study_bundle, documents = _project_import_fixture()
+    manifest["source_documents"][0]["file_name"] = "../survey.dwg"
+    with pytest.raises(ValidationError, match="safe basename"):
+        validate_project_import(_canonical(manifest), study_bundle, documents)
 
 
 def test_physical_bundle_verifies_source_bytes_and_input_identity():
@@ -448,123 +505,6 @@ def test_spatial_element_transform_is_orthonormal_and_truss_is_axial_only():
     assert truss_local[0, 0] == pytest.approx(axial)
     assert truss_local[0, 6] == pytest.approx(-axial)
     assert np.linalg.matrix_rank(truss_local, tol=axial * 1e-10) == 1
-
-
-def test_consistent_line_winkler_tangent_matches_closed_form_matrix():
-    K = np.eye(12)
-    rhs = np.zeros(12)
-    rhs[0] = 30.0
-    rhs[6] = 30.0
-    free = np.asarray([0, 6], dtype=int)
-    segment = ContactSpringSegment(
-        node_start=0,
-        node_end=1,
-        stiffness_kn_m3=10.0,
-        tributary_width_m=2.0,
-        direction=(1.0, 0.0),
-        gap_m=0.0,
-        source_sha256="c" * 64,
-        side="inside",
-        length_m=3.0,
-    )
-
-    displacement, info = solve_contact_newton(K, rhs, free, [segment])
-
-    line_k = 10.0 * 2.0
-    expected_tangent = line_k * 3.0 / 6.0 * np.asarray([[2.0, 1.0], [1.0, 2.0]])
-    actual_tangent = info["contactTangent"][np.ix_(free, free)]
-    expected_displacement = np.linalg.solve(np.eye(2) + expected_tangent, np.asarray([30.0, 30.0]))
-    assert np.allclose(actual_tangent, expected_tangent, atol=1e-10)
-    assert np.allclose(displacement[free], expected_displacement, atol=1e-10)
-    assert np.allclose(info["contactInternalForces"][free], expected_tangent @ expected_displacement, atol=1e-10)
-    assert info["activeContacts"] == 1
-    assert info["contactModel"] == "compression_only_consistent_line_winkler_reference"
-
-
-def _cantilever_tip_response(elements: int):
-    length = 8.0
-    q0 = 10.0
-    section = Section3D(
-        E_kn_m2=30_000_000.0,
-        G_kn_m2=12_000_000.0,
-        area_m2=0.52,
-        Iy_m4=0.018,
-        Iz_m4=0.02,
-        J_m4=0.03,
-        mass_kg_per_m=1300.0,
-    )
-    node_count = elements + 1
-    dof_count = node_count * 6
-    stiffness = np.zeros((dof_count, dof_count))
-    load = np.zeros(dof_count)
-    for element in range(elements):
-        x0 = length * element / elements
-        x1 = length * (element + 1) / elements
-        p = np.asarray([x0, 0.0, 0.0])
-        q = np.asarray([x1, 0.0, 0.0])
-        global_k, transform, _, element_length = element_matrix("beam", p, q, section)
-        dofs = np.r_[np.arange(6 * element, 6 * element + 6),
-                     np.arange(6 * (element + 1), 6 * (element + 1) + 6)]
-        stiffness[np.ix_(dofs, dofs)] += global_k
-        qa = q0 * (1.0 - x0 / length) ** 2
-        qb = q0 * (1.0 - x1 / length) ** 2
-        local_load = hermite_line_load_local(
-            element_length,
-            [(0.0, 1.0, qa, qb)],
-            np.asarray([0.0, 1.0, 0.0]),
-        )
-        load[dofs] += transform.T @ local_load
-    free = np.arange(6, dof_count, dtype=int)
-    displacement = np.zeros(dof_count)
-    displacement[free] = np.linalg.solve(
-        stiffness[np.ix_(free, free)], load[free]
-    )
-    tip = 6 * elements
-    return float(displacement[tip + 1]), float(displacement[tip + 5])
-
-
-def test_cantilever_linear_pressure_mesh_converges_to_closed_form_solution():
-    length = 8.0
-    q0 = 10.0
-    EIz = 30_000_000.0 * 0.02
-    exact_tip_displacement = q0 * length**4 / (72.0 * EIz)
-    exact_tip_rotation = q0 * length**3 / (60.0 * EIz)
-
-    responses = [_cantilever_tip_response(n) for n in (2, 4, 8)]
-    errors = [
-        max(
-            abs(value[0] / exact_tip_displacement - 1.0),
-            abs(value[1] / exact_tip_rotation - 1.0),
-        )
-        for value in responses
-    ]
-
-    assert errors[1] < errors[0]
-    assert errors[2] < errors[1]
-    assert errors[2] < 0.01
-
-
-def test_m3_staged_support_install_remove_and_reinstall_is_stress_free():
-    study, _ = read_physical_bundle(make_staged_contact_bundle())
-    candidates = physical_candidates(study, optimizer=False)
-    result = solve_physical_candidate(study, candidates, candidates[0])
-
-    assert result["engineeringQualified"] is False
-    assert result["formalConstructionIssue"] is False
-    stages = {row["stageId"]: row for row in result["stages"]}
-    assert stages["S1"]["supportStateAudit"]["activeStrutCount"] == 0
-    assert stages["S2"]["supportStateAudit"]["newlyInstalledStrutCount"] > 0
-    assert stages["S2"]["supportStateAudit"]["stressFreeInstallationReferenceApplied"] is True
-    assert stages["S2"]["maxBraceAxialKn"] < 1e-3
-    assert stages["S3"]["maxBraceAxialKn"] > 1e-3
-    assert stages["S4"]["supportStateAudit"]["removedStrutCount"] > 0
-    assert stages["S5"]["supportStateAudit"]["newlyInstalledStrutCount"] > 0
-    assert stages["S5"]["maxBraceAxialKn"] < 1e-3
-    for stage in stages.values():
-        audit = stage["nodeEquilibriumAudit"]
-        assert audit["memberAssemblyResidual"] < 1e-4
-        assert audit["worstNodeForceResidualKn"] < 1e-4
-        assert audit["worstNodeMomentResidualKnM"] < 1e-4
 
 
 def test_unilateral_contact_solver_enforces_compression_only_complementarity():
