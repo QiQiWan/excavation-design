@@ -731,6 +731,63 @@ def _cantilever_tip_response(elements: int):
     return float(displacement[tip + 1]), float(displacement[tip + 5])
 
 
+def test_m3_spatial_beam_matches_openseespy_elastic_beam_column():
+    ops = pytest.importorskip("openseespy.opensees")
+    length = 8.0
+    uniform_load = 10.0
+    section = Section3D(
+        E_kn_m2=30_000_000.0,
+        G_kn_m2=12_000_000.0,
+        area_m2=0.52,
+        Iy_m4=0.018,
+        Iz_m4=0.02,
+        J_m4=0.03,
+        mass_kg_per_m=1300.0,
+    )
+    p = np.asarray([0.0, 0.0, 0.0])
+    q = np.asarray([length, 0.0, 0.0])
+    global_k, transform, _, _ = element_matrix("beam", p, q, section)
+    local_load = hermite_line_load_local(
+        length, [(0.0, 1.0, uniform_load, uniform_load)],
+        np.asarray([0.0, 1.0, 0.0]),
+    )
+    global_load = transform.T @ local_load
+    free = np.asarray([7, 11], dtype=int)
+    m3_displacement = np.zeros(12)
+    m3_displacement[free] = np.linalg.solve(
+        global_k[np.ix_(free, free)], global_load[free]
+    )
+
+    ops.wipe()
+    try:
+        ops.model("basic", "-ndm", 2, "-ndf", 3)
+        ops.node(1, 0.0, 0.0)
+        ops.node(2, length, 0.0)
+        ops.fix(1, 1, 1, 1)
+        ops.geomTransf("Linear", 1)
+        ops.element(
+            "elasticBeamColumn", 1, 1, 2,
+            section.area_m2, section.E_kn_m2, section.Iz_m4, 1,
+        )
+        ops.timeSeries("Linear", 1)
+        ops.pattern("Plain", 1, 1)
+        ops.eleLoad("-ele", 1, "-type", "-beamUniform", uniform_load)
+        ops.constraints("Plain")
+        ops.numberer("Plain")
+        ops.system("BandGeneral")
+        ops.algorithm("Linear")
+        ops.integrator("LoadControl", 1.0)
+        ops.analysis("Static")
+        assert ops.analyze(1) == 0
+        opensees_tip_displacement = float(ops.nodeDisp(2, 2))
+        opensees_tip_rotation = float(ops.nodeDisp(2, 3))
+    finally:
+        ops.wipe()
+
+    assert abs(m3_displacement[7]) == pytest.approx(abs(opensees_tip_displacement), rel=1e-8)
+    assert abs(m3_displacement[11]) == pytest.approx(abs(opensees_tip_rotation), rel=1e-8)
+
+
 def test_cantilever_linear_pressure_mesh_converges_to_closed_form_solution():
     length = 8.0
     q0 = 10.0
