@@ -12,9 +12,9 @@ describe('LoginPage', () => {
           authenticated: true,
           identity: { actor: 'engineer', username: 'engineer', role: 'designer', authenticated: true, authMode: 'session' },
           expiresInSeconds: 28800,
-        }), { status: 200 }));
+        }), { status: 200 , headers: { 'Content-Type': 'application/json' }}));
       }
-      return Promise.resolve(new Response('{}', { status: 404 }));
+      return Promise.resolve(new Response('{}', { status: 404 , headers: { 'Content-Type': 'application/json' }}));
     }));
 
     render(<LoginPage onAuthenticated={onAuthenticated} returnTo="/docs" notice="登录会话已过期，请重新登录后继续。" />);
