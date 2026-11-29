@@ -418,6 +418,45 @@ def test_project_import_validates_original_documents_and_frozen_m3_identity():
     assert receipt["formalConstructionIssue"] is False
 
 
+def test_project_import_api_requires_designer_and_validates_uploaded_files(tmp_path, monkeypatch):
+    manifest, study_bundle, documents = _project_import_fixture()
+    monkeypatch.setenv("PITGUARD_AGENT_WORKER", "external")
+    monkeypatch.setenv("PITGUARD_AGENT_DB_PATH", str(tmp_path / "m3-project-import-api.sqlite3"))
+    monkeypatch.setenv(
+        "PITGUARD_API_KEYS",
+        json.dumps({
+            "designer-token": {"role": "designer", "actor": "designer-import"},
+            "viewer-token": {"role": "viewer", "actor": "viewer-import"},
+        }),
+    )
+    uploads = [
+        ("manifest_file", ("manifest.json", _canonical(manifest), "application/json")),
+        ("study_bundle", ("study.zip", study_bundle, "application/zip")),
+    ]
+    for item in manifest["source_documents"]:
+        uploads.append((
+            "source_documents",
+            (item["file_name"], documents[item["document_id"]], "application/octet-stream"),
+        ))
+
+    with TestClient(app) as client:
+        denied = client.post(
+            "/api/agents/m3/project-import/validate",
+            headers={"X-PitGuard-Key": "viewer-token"},
+            files=uploads,
+        )
+        assert denied.status_code == 403
+
+        accepted = client.post(
+            "/api/agents/m3/project-import/validate",
+            headers={"X-PitGuard-Key": "designer-token"},
+            files=uploads,
+        )
+        assert accepted.status_code == 200, accepted.text
+        assert accepted.json()["projectId"] == "M3-IMPORT-001"
+        assert accepted.json()["parameterDerivationPerformed"] is False
+        assert accepted.json()["formalConstructionIssue"] is False
+
 def test_project_import_rejects_tampered_source_document_bytes():
     manifest, study_bundle, documents = _project_import_fixture()
     documents["geo-01"] += b"tampered"
