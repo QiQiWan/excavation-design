@@ -22,8 +22,17 @@ jobs:
         with:
           python-version: "3.12"
       - uses: astral-sh/setup-uv@v5
+      - name: Resolve backend lockfile
+        run: uv lock --project services/api
       - name: Install backend test dependencies
         run: uv sync --project services/api --extra dev --locked
+      - name: Upload resolved backend lockfile
+        uses: actions/upload-artifact@v4
+        with:
+          name: pitguard-backend-uv-lock
+          path: services/api/uv.lock
+          if-no-files-found: error
+          retention-days: 3
       - name: Verify current version contract
         run: uv run --project services/api python scripts/verify_current_version_contract.py
       - name: Compile backend

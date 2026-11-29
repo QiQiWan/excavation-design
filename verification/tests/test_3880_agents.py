@@ -442,6 +442,31 @@ def test_human_adoption_updates_only_working_selection_and_stale_run_fails(tmp_p
     first=runtime.store.candidates(run1['id'])[0]
     assert first['metrics']['workingSelectionEligible'] is True
     assert first['metrics']['changedParameterEvidenceNeedsReconfirmation'] is True
+
+    # The current adoption contract requires a separate, byte-verified receipt
+    # for every parameter changed by the candidate. Synthetic bytes here only
+    # exercise the receipt protocol; they are not real engineering evidence.
+    from app.agents.search_rules import changed_fields
+    evidence_root=tmp_path/'agent-evidence'
+    evidence_root.mkdir()
+    monkeypatch.setenv('PITGUARD_AGENT_EVIDENCE_ROOT',str(evidence_root))
+    candidate_result=repo.load(first['resultHash'])
+    changed=changed_fields(result['snapshot'],candidate_result['snapshot'])
+    assert changed
+    for index,(field,change) in enumerate(sorted(changed.items())):
+        relative=f'candidate-source-{index}.txt'
+        raw=(f'Synthetic test receipt for {field}; declared candidate value={change["after"]}.').encode('utf-8')
+        (evidence_root/relative).write_bytes(raw)
+        runtime.store.register_evidence(
+            run1['id'],first['id'],field_path=field,relative_path=relative,
+            expected_sha256=sha256(raw).hexdigest(),declared_value=change['after'],
+            source_reference='Synthetic test-only source receipt; not an engineering source document.',
+            method_basis='This receipt exercises raw-byte identity and reviewer traceability only; it does not validate the engineering interpretation.',
+            reviewer='test-reviewer')
+    evidence=runtime.store.candidate_evidence(run1['id'],first['id'])
+    assert evidence['adoptionEvidenceComplete'] is True
+    assert evidence['missingFields']==[]
+
     receipt=runtime.store.decide(run1['id'],candidate_id=first['id'],decision='adopt_for_working_copy',
          expected_snapshot_hash=result['snapshotHash'],acknowledgement=True,
          comment='This synthetic working copy remains subject to material and connection checks.',
