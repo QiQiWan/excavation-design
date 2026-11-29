@@ -298,6 +298,8 @@ def solve_physical_candidate(study:M3PhysicalStudy,all_candidates:list[dict],can
         load,pressure_refs,load_audit=_load_wall_pressures(frame,physical,graph,face_geom,wall_segments)
         rhs=load+offset
         springs=_contact_springs(physical,graph,face_geom,wall_node_ids,levels)
+        if not springs:
+            raise ValueError('No source-bound unilateral soil-contact segments were supplied for this physical stage')
         displacement,solve_info=solve_contact_newton(K,rhs,free,springs,warmstart=previous)
         soil_force=solve_info['contactInternalForces']
         residual=K@displacement+soil_force-rhs
