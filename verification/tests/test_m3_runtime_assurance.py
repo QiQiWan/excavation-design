@@ -1,0 +1,399 @@
+"""M3 spatial/physical Agent assurance tests.
+
+All fixtures are synthetic software-verification data. They exercise archive
+identity, durable task state, role isolation and numerical integration only.
+They do not qualify the M3 soil model or any real excavation design.
+"""
+from __future__ import annotations
+
+from hashlib import sha256
+from io import BytesIO
+import json
+from zipfile import ZIP_DEFLATED, ZipFile
+
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+from pydantic import ValidationError
+
+from app.agents.m3_runtime import SpatialAgentStore
+from app.agents.store import ConflictError
+from app.main import app
+from app.services.m3_physical_evidence import M3PhysicalStudy, read_physical_bundle
+from app.services.m3_physical_solver import hermite_line_load_local, physical_candidates
+
+
+def _canonical(payload: object) -> bytes:
+    return json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def _synthetic_study_payload(*, project_id: str, pressure_kpa: float) -> tuple[dict, dict[str, bytes]]:
+    vertices = [
+        {"x": 0.0, "y": 0.0},
+        {"x": 24.0, "y": 0.0},
+        {"x": 24.0, "y": 16.0},
+        {"x": 0.0, "y": 16.0},
+    ]
+    topology = {
+        "schemaVersion": "pitguard.m3-plan-input/1",
+        "project_id": project_id,
+        "support_level": 0,
+        "excavation": {"id": "EXC-01", "vertices": vertices},
+        "forbidden_zones": [],
+        "min_support_spacing_m": 4.0,
+        "target_spacing_m": 9.0,
+        "end_inset_m": 4.0,
+        "corner_brace_offset_m": 3.0,
+        "minimum_member_length_m": 3.0,
+        "obstacle_clearance_m": 0.6,
+    }
+    section = {
+        "E_kn_m2": 30_000_000.0,
+        "G_kn_m2": 12_000_000.0,
+        "area_m2": 0.52,
+        "Iy_m4": 0.018,
+        "Iz_m4": 0.018,
+        "J_m4": 0.03,
+        "mass_kg_per_m": 1300.0,
+    }
+    frame = {
+        "schemaVersion": "pitguard.m3-spatial-frame/1",
+        "topology": topology,
+        "crown_z_m": 0.0,
+        "strut_z_m": -3.0,
+        "toe_z_m": -13.0,
+        "max_wall_mesh_m": 8.0,
+        "wall_pile_spacing_m": 0.9,
+        "wall_section": section,
+        "wale_section": section,
+        "crown_section": section,
+        "strut_section": section,
+        "column_sites": [],
+        "toe_condition": "ideal_fixed_toe_reference",
+        "stages": [
+            {
+                "id": "S1",
+                "excavation_depth_m": 3.0,
+                "struts_installed": True,
+                "lateral_soil_spring_kn_per_m2": 0.0,
+                "face_tractions": [
+                    {
+                        "face_index": face,
+                        "net_pressure_kpa": 0.0,
+                        "source_sha256": "0" * 64,
+                        "method_reference": "synthetic zero legacy traction",
+                    }
+                    for face in range(4)
+                ],
+            }
+        ],
+        "evidence_level": "synthetic_benchmark",
+        "max_evaluations": 2,
+        "max_runtime_seconds": 30.0,
+    }
+
+    source_files: dict[str, bytes] = {}
+    profiles = []
+    for face in range(4):
+        samples = [
+            {"zM": 0.0, "pressureKpa": float(pressure_kpa)},
+            {"zM": -13.0, "pressureKpa": float(pressure_kpa)},
+        ]
+        source_record = {
+            "schemaVersion": "pitguard.m3-physical-source/1",
+            "projectId": project_id,
+            "stageId": "S1",
+            "faceIndex": face,
+            "coordinateDatum": "project_local_z_m",
+            "evidenceLevel": "synthetic_benchmark",
+            "methodReference": "Synthetic constant pressure profile",
+            "kind": "net_pressure_profile",
+            "pressureBasis": "external_net_traction_excluding_winkler_reaction",
+            "pressureUnit": "kPa",
+            "samples": samples,
+        }
+        source_bytes = _canonical(source_record)
+        digest = sha256(source_bytes).hexdigest()
+        source_files[f"sources/{digest}.json"] = source_bytes
+        profiles.append(
+            {
+                "pressure_basis": "external_net_traction_excluding_winkler_reaction",
+                "face_index": face,
+                "samples": [
+                    {"z_m": 0.0, "pressure_kpa": float(pressure_kpa)},
+                    {"z_m": -13.0, "pressure_kpa": float(pressure_kpa)},
+                ],
+                "source_sha256": digest,
+                "method_reference": "Synthetic constant pressure profile",
+            }
+        )
+
+    study_payload = {
+        "schemaVersion": "pitguard.m3-physical-study/1",
+        "frame": frame,
+        "boundary": {
+            "model_kind": "unilateral_winkler_with_distributed_net_pressure_reference",
+            "max_vertical_mesh_m": 3.0,
+            "stages": [{"stage_id": "S1", "profiles": profiles, "contacts": []}],
+        },
+    }
+    return study_payload, source_files
+
+
+def make_physical_bundle(*, project_id: str = "M3-SYNTH-001", pressure_kpa: float = 5.0) -> bytes:
+    payload, sources = _synthetic_study_payload(project_id=project_id, pressure_kpa=pressure_kpa)
+    study = M3PhysicalStudy.model_validate(payload)
+    study_bytes = _canonical(study.model_dump(mode="json", by_alias=True))
+    buffer = BytesIO()
+    with ZipFile(buffer, "w", compression=ZIP_DEFLATED) as archive:
+        archive.writestr("study.json", study_bytes)
+        for name, raw in sorted(sources.items()):
+            archive.writestr(name, raw)
+    return buffer.getvalue()
+
+
+def _rewrite_zip(raw: bytes, mutate) -> bytes:
+    source = BytesIO(raw)
+    target = BytesIO()
+    with ZipFile(source, "r") as original, ZipFile(target, "w", ZIP_DEFLATED) as changed:
+        files = {name: original.read(name) for name in original.namelist()}
+        mutate(files)
+        for name, content in files.items():
+            changed.writestr(name, content)
+    return target.getvalue()
+
+
+def test_physical_bundle_verifies_source_bytes_and_input_identity():
+    raw = make_physical_bundle()
+    study, audit = read_physical_bundle(raw)
+
+    assert study.frame.topology.project_id == "M3-SYNTH-001"
+    assert audit["archiveSha256"] == sha256(raw).hexdigest()
+    assert audit["studySha256"]
+    assert audit["sourceCount"] == 4
+    assert len(audit["verifiedSources"]) == 4
+    assert audit["status"] == "byte_integrity_and_input_identity_verified_only"
+    assert audit["sourceAuthenticityReviewed"] is False
+    assert audit["engineeringQualified"] is False
+    assert audit["formalConstructionIssue"] is False
+
+
+def test_physical_bundle_rejects_tampered_source_bytes():
+    raw = make_physical_bundle()
+
+    def tamper(files):
+        name = next(path for path in files if path.startswith("sources/"))
+        files[name] = files[name] + b" "
+
+    corrupted = _rewrite_zip(raw, tamper)
+    with pytest.raises(ValueError, match="SHA mismatch"):
+        read_physical_bundle(corrupted)
+
+
+def test_physical_bundle_rejects_changed_pressure_with_old_source_receipt():
+    raw = make_physical_bundle()
+
+    def tamper(files):
+        payload = json.loads(files["study.json"])
+        payload["boundary"]["stages"][0]["profiles"][0]["samples"][0]["pressure_kpa"] = 99.0
+        files["study.json"] = _canonical(payload)
+
+    corrupted = _rewrite_zip(raw, tamper)
+    with pytest.raises(ValueError, match="source content differs"):
+        read_physical_bundle(corrupted)
+
+
+def test_physical_bundle_rejects_path_traversal_and_unreferenced_files():
+    buffer = BytesIO()
+    with ZipFile(buffer, "w", ZIP_DEFLATED) as archive:
+        archive.writestr("../study.json", b"{}")
+    with pytest.raises(ValueError, match="Unsafe or duplicate"):
+        read_physical_bundle(buffer.getvalue())
+
+    raw = make_physical_bundle()
+    corrupted = _rewrite_zip(raw, lambda files: files.update({"extra.json": b"{}"}))
+    with pytest.raises(ValueError, match="Unexpected file"):
+        read_physical_bundle(corrupted)
+
+
+def test_physical_bundle_rejects_duplicate_json_keys():
+    buffer = BytesIO()
+    with ZipFile(buffer, "w", ZIP_DEFLATED) as archive:
+        archive.writestr("study.json", b'{"schemaVersion":"x","schemaVersion":"y"}')
+    with pytest.raises(ValueError, match="Duplicate JSON field"):
+        read_physical_bundle(buffer.getvalue())
+
+
+def test_physical_bundle_rejects_non_monotone_pressure_profile():
+    payload, _ = _synthetic_study_payload(project_id="M3-SYNTH-002", pressure_kpa=5.0)
+    payload["boundary"]["stages"][0]["profiles"][0]["samples"] = [
+        {"z_m": -13.0, "pressure_kpa": 5.0},
+        {"z_m": 0.0, "pressure_kpa": 5.0},
+    ]
+    with pytest.raises(ValidationError):
+        M3PhysicalStudy.model_validate(payload)
+
+
+def test_geometry_candidates_are_research_only_and_bounded():
+    study, audit = read_physical_bundle(make_physical_bundle())
+    candidates = physical_candidates(study, optimizer=False)
+
+    assert candidates
+    assert len(candidates) <= study.frame.max_evaluations
+    assert all(row["formalConstructionIssue"] is False for row in candidates)
+    assert all(row["engineeringQualified"] is False for row in candidates)
+    assert all(row["requiredEngineeringChecks"] for row in candidates)
+    assert audit["engineeringQualified"] is False
+
+
+def test_hermite_line_load_preserves_resultant_for_constant_and_linear_pressure():
+    direction = np.asarray([0.0, 1.0, 0.0])
+    constant = hermite_line_load_local(5.0, [(0.0, 1.0, 10.0, 10.0)], direction)
+    assert constant[1] + constant[7] == pytest.approx(50.0, abs=1e-10)
+
+    linear = hermite_line_load_local(5.0, [(0.0, 1.0, 10.0, 20.0)], direction)
+    assert linear[1] + linear[7] == pytest.approx(75.0, abs=1e-10)
+
+
+def test_m3_store_is_idempotent_and_persists_source_blob(tmp_path):
+    raw = make_physical_bundle()
+    db_path = tmp_path / "m3-agent.sqlite3"
+    store = SpatialAgentStore(db_path)
+    first = store.create(raw, actor="designer-a", client_request_id="m3-request-0001", optimizer=False)
+    second = store.create(raw, actor="designer-a", client_request_id="m3-request-0001", optimizer=False)
+
+    assert first["id"] == second["id"]
+    assert first["status"] == "queued"
+    assert first["formalConstructionIssue"] is False
+    assert len(store.events(first["id"])) == 1
+    assert store.load_blob(first)[1]["archiveSha256"] == first["bundleSha256"]
+
+    reopened = SpatialAgentStore(db_path)
+    assert reopened.get(first["id"])["bundleSha256"] == first["bundleSha256"]
+    assert reopened.events(first["id"])[0]["type"] == "study_submitted"
+
+    with pytest.raises(ConflictError, match="Idempotency request conflicts"):
+        store.create(
+            make_physical_bundle(pressure_kpa=6.0),
+            actor="designer-a",
+            client_request_id="m3-request-0001",
+            optimizer=False,
+        )
+
+
+def test_m3_store_detects_modified_content_addressed_blob(tmp_path):
+    raw = make_physical_bundle()
+    store = SpatialAgentStore(tmp_path / "m3-agent.sqlite3")
+    run = store.create(raw, actor="designer-a", optimizer=False)
+    path = store._source_path(run["bundleSha256"])
+    path.write_bytes(path.read_bytes() + b"tamper")
+
+    with pytest.raises(ValueError, match="Stored M3 source archive bytes differ"):
+        store.load_blob(run)
+
+
+def test_m3_store_lease_recovery_rejects_stale_worker(tmp_path, monkeypatch):
+    import app.agents.m3_runtime as m3_runtime
+
+    clock = [1000.0]
+    monkeypatch.setattr(m3_runtime, "time", lambda: clock[0])
+    store = SpatialAgentStore(tmp_path / "m3-agent.sqlite3")
+    run = store.create(make_physical_bundle(), actor="designer-a", optimizer=False)
+
+    first = store.claim("worker-a", run_id=run["id"], lease_seconds=10)
+    assert first is not None
+    assert first["attempt"] == 1
+    assert store.claim("worker-b", run_id=run["id"], lease_seconds=10) is None
+
+    clock[0] = 1011.0
+    second = store.claim("worker-b", run_id=run["id"], lease_seconds=10)
+    assert second is not None
+    assert second["attempt"] == 2
+
+    with pytest.raises(ConflictError, match="lease or cursor was lost"):
+        store.commit_candidate(
+            first, "worker-a",
+            {"candidateId": "M3-C1", "status": "blocked"},
+            0.01, done=True,
+        )
+
+    committed = store.commit_candidate(
+        second, "worker-b",
+        {"candidateId": "M3-C1", "status": "blocked"},
+        0.01, done=True,
+    )
+    assert committed["nextIndex"] == 1
+    assert store.candidates(run["id"])[0]["result"]["status"] == "blocked"
+
+
+def test_m3_store_pause_resume_cancel_state_machine(tmp_path):
+    store = SpatialAgentStore(tmp_path / "m3-agent.sqlite3")
+    run = store.create(make_physical_bundle(), actor="designer-a", optimizer=False)
+
+    paused = store.change_state(run["id"], "pause")
+    assert paused["status"] == "paused"
+    assert store.claim("worker-a", run_id=run["id"]) is None
+
+    resumed = store.change_state(run["id"], "resume")
+    assert resumed["status"] == "queued"
+    assert store.claim("worker-a", run_id=run["id"]) is not None
+
+    store2 = SpatialAgentStore(tmp_path / "m3-cancel.sqlite3")
+    queued = store2.create(make_physical_bundle(project_id="M3-CANCEL-001"), actor="designer-a", optimizer=False)
+    cancelled = store2.change_state(queued["id"], "cancel")
+    assert cancelled["status"] == "cancelled"
+    assert store2.claim("worker-b", run_id=queued["id"]) is None
+    with pytest.raises(ConflictError):
+        store2.change_state(queued["id"], "resume")
+
+
+def test_m3_api_enforces_authentication_and_project_actor_isolation(tmp_path, monkeypatch):
+    monkeypatch.setenv("PITGUARD_AGENT_WORKER", "external")
+    monkeypatch.setenv("PITGUARD_AGENT_DB_PATH", str(tmp_path / "m3-api.sqlite3"))
+    monkeypatch.setenv(
+        "PITGUARD_API_KEYS",
+        json.dumps(
+            {
+                "designer-a-token": {"role": "designer", "actor": "designer-a"},
+                "designer-b-token": {"role": "designer", "actor": "designer-b"},
+                "viewer-token": {"role": "viewer", "actor": "viewer-a"},
+                "checker-token": {"role": "checker", "actor": "checker-a"},
+            }
+        ),
+    )
+    raw = make_physical_bundle(project_id="M3-API-001")
+
+    with TestClient(app) as client:
+        assert client.get("/api/agents/m3/schema").status_code == 401
+        viewer = {"X-PitGuard-Key": "viewer-token"}
+        designer = {"X-PitGuard-Key": "designer-a-token"}
+        other_designer = {"X-PitGuard-Key": "designer-b-token"}
+        checker = {"X-PitGuard-Key": "checker-token"}
+
+        assert client.get("/api/agents/m3/schema", headers=viewer).status_code == 200
+        denied = client.post(
+            "/api/agents/m3/runs",
+            headers=viewer,
+            files={"bundle": ("study.zip", raw, "application/zip")},
+        )
+        assert denied.status_code == 403
+
+        created = client.post(
+            "/api/agents/m3/runs",
+            headers=designer,
+            params={"optimizer": "false", "client_request_id": "m3-api-req-0001"},
+            files={"bundle": ("study.zip", raw, "application/zip")},
+        )
+        assert created.status_code == 201, created.text
+        run_id = created.json()["id"]
+        assert created.json()["formalConstructionIssue"] is False
+
+        assert client.get(f"/api/agents/m3/runs/{run_id}", headers=other_designer).status_code == 403
+        assert client.get(f"/api/agents/m3/runs/{run_id}", headers=checker).status_code == 200
+        own_runs = client.get(
+            "/api/agents/m3/runs",
+            headers=designer,
+            params={"project_id": "M3-API-001"},
+        )
+        assert own_runs.status_code == 200
+        assert [row["id"] for row in own_runs.json()["runs"]] == [run_id]

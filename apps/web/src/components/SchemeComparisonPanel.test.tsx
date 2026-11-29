@@ -90,7 +90,7 @@ describe('SchemeComparisonPanel', () => {
           supports: [{ id: `${candidateId}-S1`, start: { x: 5, y: 0 }, end: { x: 5, y: 10 }, role: 'main_strut' }], columns: [],
         },
       })),
-    }), { status: 200 }));
+    }), { status: 200 , headers: { 'Content-Type': 'application/json' }}));
     vi.stubGlobal('fetch', fetchMock);
     const { container } = render(<SchemeComparisonPanel project={lightweight} compact />);
     await waitFor(() => expect(container.querySelectorAll('.schemeLine').length).toBeGreaterThanOrEqual(3));

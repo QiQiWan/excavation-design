@@ -22,7 +22,7 @@ beforeEach(() => {
       { id: 'SYS-2', family: 'center_island', title: '中心岛法或留土分区施工', priority: 2, generationMode: 'system_selection_required', candidateReadiness: 'system_definition_required', automaticGenerationAvailable: false, prerequisites: [], hardBoundaries: [], nextAction: '先定义模型' },
     ] },
     nextActions: [],
-  }), { status: 200 })));
+  }), { status: 200 , headers: { 'Content-Type': 'application/json' }})));
 });
 
 afterEach(() => vi.unstubAllGlobals());

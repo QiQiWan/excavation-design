@@ -16,7 +16,7 @@ beforeEach(() => {
   vi.stubGlobal('confirm', vi.fn(() => true));
   vi.stubGlobal('fetch', vi.fn((url: string, init?: RequestInit) => {
     if (url.endsWith('/api/projects') && (!init?.method || init.method === 'GET')) {
-      return Promise.resolve(new Response(JSON.stringify([project]), { status: 200 }));
+      return Promise.resolve(new Response(JSON.stringify([project]), { status: 200 , headers: { 'Content-Type': 'application/json' }}));
     }
     if (url.endsWith('/api/projects/project-delete') && init?.method === 'DELETE') {
       return Promise.resolve(new Response(JSON.stringify({
@@ -25,9 +25,9 @@ beforeEach(() => {
         projectName: project.name,
         deletedTaskCount: 0,
         deletedArtifactCount: 0,
-      }), { status: 200 }));
+      }), { status: 200 , headers: { 'Content-Type': 'application/json' }}));
     }
-    return Promise.resolve(new Response('{}', { status: 200 }));
+    return Promise.resolve(new Response('{}', { status: 200 , headers: { 'Content-Type': 'application/json' }}));
   }));
 });
 

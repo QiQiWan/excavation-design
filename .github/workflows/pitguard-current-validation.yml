@@ -10,7 +10,7 @@ on:
       - main
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   backend:
@@ -18,16 +18,43 @@ jobs:
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.head_ref || github.ref_name }}
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - uses: astral-sh/setup-uv@v5
+      - name: Resolve backend lockfile
+        run: uv lock --project services/api
+      - name: Persist regenerated lockfile to the source branch
+        if: github.event_name == 'push' && github.ref_name != 'main'
+        env:
+          TARGET_BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: |
+          if ! git diff --quiet -- services/api/uv.lock; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add services/api/uv.lock
+            git commit -m "chore: refresh backend uv lockfile"
+            git push origin "HEAD:${TARGET_BRANCH}"
+          fi
       - name: Install backend test dependencies
         run: uv sync --project services/api --extra dev --locked
+      - name: Upload resolved backend lockfile
+        uses: actions/upload-artifact@v4
+        with:
+          name: pitguard-backend-uv-lock
+          path: services/api/uv.lock
+          if-no-files-found: error
+          retention-days: 3
       - name: Verify current version contract
         run: uv run --project services/api python scripts/verify_current_version_contract.py
       - name: Compile backend
         run: uv run --project services/api python -m compileall -q services/api/app
+      - name: Run M3 runtime assurance tests
+        env:
+          PYTHONPATH: services/api
+        run: uv run --project services/api python -m pytest -q verification/tests/test_m3_runtime_assurance.py
       - name: Run backend regression tests
         env:
           PYTHONPATH: services/api

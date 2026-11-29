@@ -1,5 +1,6 @@
 import { fireEvent, render, screen } from '@testing-library/react';
 import RebarDesignPanel from './RebarDesignPanel';
+import { afterEach, beforeEach, vi } from 'vitest';
 import type { Project } from '../types/domain';
 
 const project: Project = {
@@ -39,11 +40,15 @@ const manifest = {
   sheets: [{ sheetNo: 'R-02', title: '地下连续墙分区配筋立面图', category: 'rebar_elevation', scale: '1:100', file: 'R-02.dxf' }]
 };
 
-vi.stubGlobal('fetch', vi.fn((url: string) => {
-  if (url.includes('/rebar/design-scheme')) return Promise.resolve(new Response(JSON.stringify(scheme), { status: 200 }));
-  if (url.includes('/drawings-manifest')) return Promise.resolve(new Response(JSON.stringify(manifest), { status: 200 }));
-  return Promise.resolve(new Response('{}', { status: 200 }));
-}));
+beforeEach(() => {
+  vi.stubGlobal('fetch', vi.fn((url: string) => {
+  if (url.includes('/rebar/design-scheme')) return Promise.resolve(new Response(JSON.stringify(scheme), { status: 200 , headers: { 'Content-Type': 'application/json' }}));
+  if (url.includes('/drawings-manifest')) return Promise.resolve(new Response(JSON.stringify(manifest), { status: 200 , headers: { 'Content-Type': 'application/json' }}));
+  return Promise.resolve(new Response('{}', { status: 200 , headers: { 'Content-Type': 'application/json' }}));
+  }));
+});
+
+afterEach(() => vi.unstubAllGlobals());
 
 describe('RebarDesignPanel', () => {
   it('renders guided diagnosis and review-only CAD gate', async () => {

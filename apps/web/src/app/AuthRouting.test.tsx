@@ -11,22 +11,22 @@ describe('application login routing', () => {
     window.history.replaceState({}, '', '/docs');
     vi.stubGlobal('fetch', vi.fn((url: string, init?: RequestInit) => {
       if (url.endsWith('/api/auth/status')) {
-        return Promise.resolve(new Response(JSON.stringify({ loginRequired: true, mode: 'session_login_and_api_key_rbac', sessionTtlSeconds: 28800 }), { status: 200 }));
+        return Promise.resolve(new Response(JSON.stringify({ loginRequired: true, mode: 'session_login_and_api_key_rbac', sessionTtlSeconds: 28800 }), { status: 200 , headers: { 'Content-Type': 'application/json' }}));
       }
       if (url.endsWith('/api/auth/me')) {
-        return Promise.resolve(new Response(JSON.stringify({ detail: '未登录或会话已过期' }), { status: 401 }));
+        return Promise.resolve(new Response(JSON.stringify({ detail: '未登录或会话已过期' }), { status: 401 , headers: { 'Content-Type': 'application/json' }}));
       }
       if (url.endsWith('/api/auth/login') && init?.method === 'POST') {
         return Promise.resolve(new Response(JSON.stringify({
           authenticated: true,
           identity: { actor: 'engineer', username: 'engineer', role: 'designer', authenticated: true, authMode: 'session' },
           expiresInSeconds: 28800,
-        }), { status: 200 }));
+        }), { status: 200 , headers: { 'Content-Type': 'application/json' }}));
       }
-      if (url.endsWith('/health')) return Promise.resolve(new Response(JSON.stringify({ status: 'ok', service: 'pitguard-api' }), { status: 200 }));
-      if (url.endsWith('/api/system/diagnostics')) return Promise.resolve(new Response(JSON.stringify({ version: '3.24.1', pythonVersion: '3.11', missingModules: [], modules: [] }), { status: 200 }));
-      if (url.endsWith('/api/documentation')) return Promise.resolve(new Response(JSON.stringify({ title: 'PitGuard 操作文档', version: '3.24.1', chapters: [], standardsMatrix: { steps: [], catalog: [], precedence: [] }, calculationPrinciples: [], fileGuide: [] }), { status: 200 }));
-      return Promise.resolve(new Response('{}', { status: 200 }));
+      if (url.endsWith('/health')) return Promise.resolve(new Response(JSON.stringify({ status: 'ok', service: 'pitguard-api' }), { status: 200 , headers: { 'Content-Type': 'application/json' }}));
+      if (url.endsWith('/api/system/diagnostics')) return Promise.resolve(new Response(JSON.stringify({ version: '3.24.1', pythonVersion: '3.11', missingModules: [], modules: [] }), { status: 200 , headers: { 'Content-Type': 'application/json' }}));
+      if (url.endsWith('/api/documentation')) return Promise.resolve(new Response(JSON.stringify({ title: 'PitGuard 操作文档', version: '3.24.1', chapters: [], standardsMatrix: { steps: [], catalog: [], precedence: [] }, calculationPrinciples: [], fileGuide: [] }), { status: 200 , headers: { 'Content-Type': 'application/json' }}));
+      return Promise.resolve(new Response('{}', { status: 200 , headers: { 'Content-Type': 'application/json' }}));
     }));
 
     render(<App />);
@@ -46,12 +46,12 @@ describe('application login routing', () => {
   it('redirects to the login route when a session expires during use', async () => {
     window.history.replaceState({}, '', '/');
     vi.stubGlobal('fetch', vi.fn((url: string) => {
-      if (url.endsWith('/api/auth/status')) return Promise.resolve(new Response(JSON.stringify({ loginRequired: true, mode: 'session', sessionTtlSeconds: 28800 }), { status: 200 }));
-      if (url.endsWith('/api/auth/me')) return Promise.resolve(new Response(JSON.stringify({ authenticated: true, identity: { actor: 'engineer', username: 'engineer', role: 'designer', authenticated: true, authMode: 'session' } }), { status: 200 }));
-      if (url.endsWith('/health')) return Promise.resolve(new Response(JSON.stringify({ status: 'ok', service: 'pitguard-api' }), { status: 200 }));
-      if (url.endsWith('/api/system/diagnostics')) return Promise.resolve(new Response(JSON.stringify({ version: '3.24.1', pythonVersion: '3.11', missingModules: [], modules: [] }), { status: 200 }));
-      if (url.endsWith('/api/projects')) return Promise.resolve(new Response(JSON.stringify([]), { status: 200 }));
-      return Promise.resolve(new Response('{}', { status: 200 }));
+      if (url.endsWith('/api/auth/status')) return Promise.resolve(new Response(JSON.stringify({ loginRequired: true, mode: 'session', sessionTtlSeconds: 28800 }), { status: 200 , headers: { 'Content-Type': 'application/json' }}));
+      if (url.endsWith('/api/auth/me')) return Promise.resolve(new Response(JSON.stringify({ authenticated: true, identity: { actor: 'engineer', username: 'engineer', role: 'designer', authenticated: true, authMode: 'session' } }), { status: 200 , headers: { 'Content-Type': 'application/json' }}));
+      if (url.endsWith('/health')) return Promise.resolve(new Response(JSON.stringify({ status: 'ok', service: 'pitguard-api' }), { status: 200 , headers: { 'Content-Type': 'application/json' }}));
+      if (url.endsWith('/api/system/diagnostics')) return Promise.resolve(new Response(JSON.stringify({ version: '3.24.1', pythonVersion: '3.11', missingModules: [], modules: [] }), { status: 200 , headers: { 'Content-Type': 'application/json' }}));
+      if (url.endsWith('/api/projects')) return Promise.resolve(new Response(JSON.stringify([]), { status: 200 , headers: { 'Content-Type': 'application/json' }}));
+      return Promise.resolve(new Response('{}', { status: 200 , headers: { 'Content-Type': 'application/json' }}));
     }));
 
     render(<App />);
@@ -69,7 +69,7 @@ describe('API outage resilience', () => {
     window.history.replaceState({}, '', '/');
     vi.stubGlobal('fetch', vi.fn((url: string) => {
       if (url.endsWith('/api/auth/status')) return Promise.reject(new TypeError('Failed to fetch'));
-      return Promise.resolve(new Response('{}', { status: 200 }));
+      return Promise.resolve(new Response('{}', { status: 200 , headers: { 'Content-Type': 'application/json' }}));
     }));
 
     render(<App />);
