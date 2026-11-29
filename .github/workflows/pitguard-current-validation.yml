@@ -27,7 +27,7 @@ jobs:
       - name: Resolve backend lockfile
         run: uv lock --project services/api
       - name: Persist regenerated lockfile to the source branch
-        if: github.ref_name != 'main' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)
+        if: github.event_name == 'push' && github.ref_name != 'main'
         env:
           TARGET_BRANCH: ${{ github.head_ref || github.ref_name }}
         run: |
