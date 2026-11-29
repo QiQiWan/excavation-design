@@ -291,6 +291,65 @@ def test_m3_store_detects_modified_content_addressed_blob(tmp_path):
     with pytest.raises(ValueError, match="Stored M3 source archive bytes differ"):
         store.load_blob(run)
 
+def test_m3_store_repairs_interrupted_content_addressed_blob(tmp_path):
+    raw = make_physical_bundle()
+    store = SpatialAgentStore(tmp_path / "m3-agent.sqlite3")
+    digest = sha256(raw).hexdigest()
+    path = store._source_path(digest)
+    path.write_bytes(b"partial write left by an interrupted process")
+
+    run = store.create(raw, actor="designer-a", optimizer=False)
+
+    assert path.read_bytes() == raw
+    assert store.load_blob(run)[1]["archiveSha256"] == digest
+    assert not list(path.parent.glob("." + path.name + ".*.tmp"))
+
+
+
+def test_m3_runtime_renews_lease_during_long_candidate(tmp_path, monkeypatch):
+    import time as time_module
+    import app.agents.m3_runtime as m3_runtime
+
+    store = SpatialAgentStore(tmp_path / "m3-heartbeat.sqlite3")
+    run = store.create(make_physical_bundle(), actor="designer-a", optimizer=False)
+    heartbeat_calls = []
+    competitor_claims = []
+    original_heartbeat = store.heartbeat
+
+    def tracked_heartbeat(*args, **kwargs):
+        heartbeat_calls.append(args[1])
+        return original_heartbeat(*args, **kwargs)
+
+    def slow_solver(study, candidates, candidate):
+        time_module.sleep(0.15)  # Longer than the deliberately short lease.
+        competitor_claims.append(
+            store.claim("competing-worker", run_id=run["id"], lease_seconds=0.05)
+        )
+        return {"candidateId": candidate["candidateId"], "status": "solved"}
+
+    def fake_metrics(result, frame):
+        return {
+            "candidateId": result["candidateId"],
+            "status": "nonlinear_contact_reference_solved_only",
+            "engineeringQualified": False,
+            "formalConstructionIssue": False,
+        }
+
+    monkeypatch.setattr(store, "heartbeat", tracked_heartbeat)
+    monkeypatch.setattr(m3_runtime, "solve_physical_candidate", slow_solver)
+    monkeypatch.setattr(m3_runtime, "objective_metrics", fake_metrics)
+
+    runtime = m3_runtime.SpatialAgentRuntime(
+        store, lease_seconds=0.05, heartbeat_interval_seconds=0.01
+    )
+    progressed = runtime.process_one(run["id"])
+
+    assert heartbeat_calls
+    assert competitor_claims == [None]
+    assert progressed["nextIndex"] == 1
+    assert progressed["status"] == "queued"
+    assert store.candidates(run["id"])[0]["result"]["engineeringQualified"] is False
+
 
 def test_m3_store_lease_recovery_rejects_stale_worker(tmp_path, monkeypatch):
     import app.agents.m3_runtime as m3_runtime
