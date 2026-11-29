@@ -40,7 +40,9 @@ $$\delta_{tip}=\frac{q_0 L^4}{72EI},\qquad \theta_{tip}=\frac{q_0 L^3}{60EI}$$
 
 测试分别采用4、8、16个 Euler-Bernoulli 梁单元，比较自由端位移与转角的相对误差，要求随网格加密下降，并在最细网格达到既定误差限。
 
-该解析基准验证梁单元、局部荷载向量和装配流程。它不验证真实基坑的土体本构、桩趾约束、支撑节点和施工参数。
+同时增加 OpenSeesPy 的二维 `elasticBeamColumn` 同输入对照：相同梁长、截面面积、弹性模量、惯性矩、固定端约束和均布横向荷载，比较自由端位移与转角。CI 使用已声明的 `benchmark` 可选依赖安装 OpenSeesPy 并执行该测试。
+
+解析基准和 OpenSeesPy 对照共同验证梁单元、局部荷载向量和装配流程。它们不验证真实基坑的土体本构、桩趾约束、支撑节点和施工参数。
 
 ## 4. 节点平衡与构件内力审计
 
@@ -105,7 +107,7 @@ $$\mathbf r_i=\sum_j\mathbf f_{ij}^{member}+\mathbf f_i^{soil}-\mathbf f_i^{load
 - 节点合力、合矩和构件内力装配审计；
 - 项目资料字节篡改、研究包摘要不匹配、围护面缺项、阶段不一致、土层重叠和危险文件名阻断。
 
-本轮 CI 验收：M3 专项测试31项通过，后端完整回归188项通过，前端24个测试文件/92项通过，TypeScript 编译和 Vite 生产构建通过。
+本轮 CI 验收：M3 专项测试32项通过（含 OpenSeesPy 同输入对照），后端完整回归189项通过，前端24个测试文件/92项通过，TypeScript 编译和 Vite 生产构建通过。
  
 所有研究候选继续保持 `engineeringQualified=false`、`formalConstructionIssue=false`。本轮不解除正式设计发行门禁。
 
