@@ -7,6 +7,7 @@ require independent engineering evidence and review before any design use.
 from __future__ import annotations
 
 from collections import defaultdict
+from dataclasses import dataclass
 from hashlib import sha256
 from math import ceil, hypot, sqrt
 from time import perf_counter
@@ -189,80 +190,166 @@ def _load_wall_pressures(frame,physical_stage,graph,face_geom,wall_segments):
        'note':'Checks load numerical integration only; not earth-pressure model qualification'}
 
 
+@dataclass(frozen=True)
+class ContactSpringSegment:
+    """Two-node consistent unilateral Winkler segment."""
+    node_start: int
+    node_end: int
+    stiffness_kn_m3: float
+    tributary_width_m: float
+    direction: tuple[float, float]
+    gap_m: float
+    source_sha256: str
+    side: str
+    length_m: float
+
+    def __post_init__(self):
+        if self.node_start == self.node_end or self.length_m <= 0:
+            raise ValueError('Contact segment requires two distinct nodes and positive length')
+        if self.stiffness_kn_m3 <= 0 or self.tributary_width_m <= 0:
+            raise ValueError('Contact segment stiffness and tributary width must be positive')
+        if self.gap_m < 0:
+            raise ValueError('Contact segment gap must be non-negative')
+        norm = float(np.linalg.norm(np.asarray(self.direction, dtype=float)))
+        if abs(norm - 1.0) > 1e-6:
+            raise ValueError('Contact segment direction must be a unit vector')
+
+
 def _contact_springs(physical_stage,graph,face_geom,wall_node_ids,levels):
+    """Build distributed two-node Winkler segments, retaining source identity."""
     springs=[]
     for soil in physical_stage.contacts:
         f=face_geom[soil.face_index]
         direction=f['normalInward'][:2] * (1 if soil.side=='inside' else -1)
+        unit_direction=(float(direction[0]),float(direction[1]))
         for xy,width in f['widthByPosition'].items():
             for za,zb in zip(levels,levels[1:]):
                 if za<=soil.z_top_m+1e-7 and zb>=soil.z_bottom_m-1e-7:
-                    k=.5*soil.stiffness_kn_m3*width*(za-zb)
-                    for z in (za,zb):
-                        node=wall_node_ids[xy][z]
-                        springs.append((node,k,direction,soil.gap_mm/1000,soil.source_sha256,soil.side))
+                    springs.append(ContactSpringSegment(
+                        node_start=wall_node_ids[xy][za],
+                        node_end=wall_node_ids[xy][zb],
+                        stiffness_kn_m3=soil.stiffness_kn_m3,
+                        tributary_width_m=float(width),
+                        direction=unit_direction,
+                        gap_m=soil.gap_mm/1000.0,
+                        source_sha256=soil.source_sha256,
+                        side=soil.side,
+                        length_m=float(za-zb),
+                    ))
     return springs
 
 
-def solve_contact_newton(K,rhs,free,springs,*,warmstart=None,max_iterations=35):
-    """Active-contact semismooth Newton solve of convex unilateral spring energy.
+def _positive_contact_interval(d0: float, d1: float):
+    """Exact segment-coordinate interval where linearly interpolated penetration is positive."""
+    if d0 <= 0.0 and d1 <= 0.0:
+        return None
+    if d0 > 0.0 and d1 > 0.0:
+        return (0.0, 1.0)
+    root = d0 / (d0 - d1)
+    return (0.0, root) if d0 > 0.0 else (root, 1.0)
 
-    Spring force: k * max(n.dot(u)-gap,0) * n. Positive relative wall
-    displacement presses the declared soil half-space. Boundary DOFs fixed.
-    """
+
+def solve_contact_newton(K,rhs,free,springs,*,warmstart=None,max_iterations=35):
+    """Semismooth Newton solution for point and consistent line Winkler contacts."""
     nd=len(rhs)
     u=np.zeros(nd) if warmstart is None else np.array(warmstart,dtype=float).copy()
     free=np.asarray(free,dtype=int)
     fixed=np.setdiff1d(np.arange(nd),free)
     u[fixed]=0.
-    contacts=defaultdict(lambda: {'k':0.,'n':None,'gap':0.,'source':None})
-    # Aggregate equal node/side/source contributions; no contact topology changes.
-    for node,k,direction,gap,source,side in springs:
-        key=(node,tuple(float(x) for x in direction),gap,source,side)
-        contacts[key]['k']+=k
-        contacts[key]['n']=np.asarray(direction)
-        contacts[key]['gap']=gap
-        contacts[key]['source']=source
-    prepared=[]
-    for key,v in contacts.items():
-        node=key[0]
-        ix=2 if False else 6*node
-        prepared.append((ix,v['k'],v['n'],v['gap'],v['source'],key[-1]))
+    point_contacts=defaultdict(lambda: {'k':0.,'n':None,'gap':0.,'source':None})
+    line_contacts=defaultdict(float)
+    for spring in springs:
+        if isinstance(spring,ContactSpringSegment):
+            key=(spring.node_start,spring.node_end,spring.direction,spring.gap_m,
+                 spring.source_sha256,spring.side,spring.length_m)
+            line_contacts[key]+=spring.stiffness_kn_m3*spring.tributary_width_m
+        else:
+            node,k,direction,gap,source,side=spring
+            key=(node,tuple(float(x) for x in direction),gap,source,side)
+            point_contacts[key]['k']+=k
+            point_contacts[key]['n']=np.asarray(direction,dtype=float)
+            point_contacts[key]['gap']=gap
+            point_contacts[key]['source']=source
+    prepared_points=[]
+    for key,value in point_contacts.items():
+        prepared_points.append((6*key[0],value['k'],value['n'],value['gap'],value['source'],key[-1]))
+    prepared_lines=[]
+    for key,line_k in line_contacts.items():
+        node_a,node_b,direction,gap,source,side,length=key
+        prepared_lines.append((6*node_a,6*node_b,line_k,np.asarray(direction,dtype=float),
+                               gap,source,side,length))
+    gauss=((0.5-0.5/sqrt(3.0),0.5),(0.5+0.5/sqrt(3.0),0.5))
 
     def forces_and_tangent(x,build_tangent=True):
         f=np.zeros(nd)
         tangent=np.zeros_like(K) if build_tangent else None
         count=0
-        for ix,k,n,gap,source,side in prepared:
+        for ix,k,n,gap,source,side in prepared_points:
             depth=float(n@x[ix:ix+2]-gap)
-            if depth > 0:
+            if depth>0.0:
                 f[ix:ix+2]+=k*depth*n
                 count+=1
                 if build_tangent:
                     tangent[ix:ix+2,ix:ix+2]+=k*np.outer(n,n)
+        for ia,ib,line_k,n,gap,source,side,length in prepared_lines:
+            d0=float(n@x[ia:ia+2]-gap)
+            d1=float(n@x[ib:ib+2]-gap)
+            active_interval=_positive_contact_interval(d0,d1)
+            if active_interval is None:
+                continue
+            count+=1
+            left,right=active_interval
+            for gauss_x,gauss_w in gauss:
+                s=left+(right-left)*gauss_x
+                weight=(right-left)*gauss_w
+                shape=(1.0-s,s)
+                penetration=shape[0]*d0+shape[1]*d1
+                factor=line_k*length*weight
+                f[ia:ia+2]+=factor*shape[0]*penetration*n
+                f[ib:ib+2]+=factor*shape[1]*penetration*n
+                if build_tangent:
+                    for ni,ii in ((shape[0],ia),(shape[1],ib)):
+                        for nj,jj in ((shape[0],ia),(shape[1],ib)):
+                            tangent[ii:ii+2,jj:jj+2]+=factor*ni*nj*np.outer(n,n)
         return f,tangent,count
 
-    scale=max(1.,float(np.linalg.norm(rhs[free])))
+    scale=max(1.0,float(np.linalg.norm(rhs[free])))
     for iteration in range(1,max_iterations+1):
         cf,kt,active=forces_and_tangent(u)
         residual=K@u+cf-rhs
         err=float(np.linalg.norm(residual[free]))
-        if err <= max(1e-6,1e-8*scale):
+        if err<=max(1e-6,1e-8*scale):
             return u,{'converged':True,'iterations':iteration,'activeContacts':active,
                       'freeResidualKn':err,'contactInternalForces':cf,'contactTangent':kt,
-                      'contactModel':'compression_only_winkler_reference'}
+                      'contactModel':'compression_only_consistent_line_winkler_reference'}
         du,_=_solver(K+kt,-residual,free)
         trial=np.zeros(nd);trial[free]=du
-        # Backtracking on the convex nonlinear spring potential.
+
         def energy(x):
-            base=.5*float(x@(K@x))-float(rhs@x)
-            return base+sum(.5*k*max(0.,float(n@x[ix:ix+2])-gap)**2
-                        for ix,k,n,gap,_,_ in prepared)
-        e0=energy(u);step=1.
+            value=.5*float(x@(K@x))-float(rhs@x)
+            for ix,k,n,gap,source,side in prepared_points:
+                value+=.5*k*max(0.0,float(n@x[ix:ix+2])-gap)**2
+            for ia,ib,line_k,n,gap,source,side,length in prepared_lines:
+                d0=float(n@x[ia:ia+2]-gap)
+                d1=float(n@x[ib:ib+2]-gap)
+                active_interval=_positive_contact_interval(d0,d1)
+                if active_interval is None:
+                    continue
+                left,right=active_interval
+                integral=0.0
+                for gauss_x,gauss_w in gauss:
+                    s=left+(right-left)*gauss_x
+                    penetration=(1.0-s)*d0+s*d1
+                    integral+=gauss_w*(right-left)*penetration**2
+                value+=.5*line_k*length*integral
+            return value
+
+        e0=energy(u);step=1.0
         for _ in range(18):
             tentative=u+step*trial
             if energy(tentative)<=e0+1e-10:
-                u=tentative;break
+                u=tentative
+                break
             step*=.5
         else:
             raise ValueError('Unilateral soil contact Newton line search did not converge')
@@ -289,11 +376,14 @@ def solve_physical_candidate(study:M3PhysicalStudy,all_candidates:list[dict],can
             _add(Kbase,Kg,dofs)
     free=np.setdiff1d(np.arange(nd),np.array(sorted(graph.fixed),dtype=int))
     previous=np.zeros(nd);ref_by_member={};stages=[];max_ind_diff=0.
-    physical_stages={s.stage_id:s for s in study.boundary.stages}
+    previous_active_strut_ids=set()
     for stage in frame.stages:
         physical=physical_stages[stage.id]
         K=Kbase.copy();offset=np.zeros(nd)
         members=struts if stage.struts_installed else []
+        active_strut_ids={member['id'] for member in members}
+        newly_installed_strut_ids=active_strut_ids-previous_active_strut_ids
+        removed_strut_ids=previous_active_strut_ids-active_strut_ids
         for member in members:
             dofs=member['dofs'];_add(K,member['Kg'],dofs)
             if member['id'] not in ref_by_member:
@@ -326,8 +416,11 @@ def solve_physical_candidate(study:M3PhysicalStudy,all_candidates:list[dict],can
         if cross_error>1e-7:
             raise ValueError('Independent dense algebra solver disagrees with sparse solution')
         member_rows=[];brace_node_forces=[]
+        assembled_member_internal=np.zeros(nd)
         for member in base+members:
-            dofs=member['dofs'];local=member['kl']@(member['T']@(displacement[dofs]-ref_by_member.get(member['id'],np.zeros(12))))
+            dofs=member['dofs']
+            local=member['kl']@(member['T']@(displacement[dofs]-ref_by_member.get(member['id'],np.zeros(12))))
+            assembled_member_internal[dofs]+=member['T'].T@local
             member_rows.append({'memberId':member['id'],'group':member['group'],'lengthM':round(member['length'],6),
                                 'axialKn':round(max(abs(local[0]),abs(local[6])),6),
                                 'shearYKn':round(max(abs(local[1]),abs(local[7])),6),
@@ -348,9 +441,34 @@ def solve_physical_candidate(study:M3PhysicalStudy,all_candidates:list[dict],can
                         'signBasis':'element_end_resisting_force_global_xyz; action_on_node_is_negative',
                         'status':'computed_model_joint_action_only',
                         'capacityVerified':False})
+        expected_member_internal=K@displacement-offset
+        member_assembly_residual=float(np.linalg.norm(assembled_member_internal-expected_member_internal))
+        node_balance=assembled_member_internal+soil_force-load-reactions
+        node_balance_rows=[]
+        for node_id in range(len(graph.nodes)):
+            block=node_balance[6*node_id:6*node_id+6]
+            node_balance_rows.append((node_id,float(np.linalg.norm(block[:3])),float(np.linalg.norm(block[3:]))))
+        worst_force=max(node_balance_rows,key=lambda item:item[1],default=(-1,0.0,0.0))
+        worst_moment=max(node_balance_rows,key=lambda item:item[2],default=(-1,0.0,0.0))
+        equilibrium_tolerance=max(1e-4,1e-7*float(np.linalg.norm(load)))
+        if member_assembly_residual>equilibrium_tolerance:
+            raise ValueError('Element end-force assembly differs from global stiffness assembly')
+        if max(worst_force[1],worst_moment[2])>equilibrium_tolerance:
+            raise ValueError('Per-node force or moment equilibrium audit did not close')
         disp=[hypot(displacement[6*n],displacement[6*n+1])*1000 for n in graph.wale_nodes]
         maxbrace=max((row['axialKn'] for row in member_rows if row['group']=='strut'),default=0.)
         stages.append({'stageId':stage.id,'maximumWallHorizontalDisplacementMm':round(max(disp,default=0),6),
+            'supportStateAudit':{'strutsInstalled':bool(stage.struts_installed),
+                'activeStrutCount':len(active_strut_ids),
+                'newlyInstalledStrutCount':len(newly_installed_strut_ids),
+                'removedStrutCount':len(removed_strut_ids),
+                'stressFreeInstallationReferenceApplied':bool(newly_installed_strut_ids),
+                'preloadIncluded':False},
+            'nodeEquilibriumAudit':{'memberAssemblyResidual':round(member_assembly_residual,10),
+                'worstNodeForceResidualKn':round(worst_force[1],10),
+                'worstNodeForceResidualNodeId':worst_force[0],
+                'worstNodeMomentResidualKnM':round(worst_moment[2],10),
+                'worstNodeMomentResidualNodeId':worst_moment[0]},
             'maxBraceAxialKn':round(maxbrace,6),'soilContactActiveCount':solve_info['activeContacts'],
             'soilContactIterations':solve_info['iterations'], 'soilContactForceKn':round(float(np.linalg.norm(soil_force)),7),
             'freeDofResidualKn':round(free_residual,9),
@@ -366,6 +484,7 @@ def solve_physical_candidate(study:M3PhysicalStudy,all_candidates:list[dict],can
                 'uzMm':round(float(displacement[6*n+2])*1000,8)} for n in sorted(graph.wale_nodes)],
             'status':'nonlinear_contact_reference_solved_only'})
         previous=displacement.copy()
+        previous_active_strut_ids=active_strut_ids
         if not stage.struts_installed:
             ref_by_member.clear()
     out={'candidateId':candidate['candidateId'],'status':'nonlinear_contact_reference_solved_only',
