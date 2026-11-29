@@ -65,7 +65,12 @@ $$\mathbf r_i=\sum_j\mathbf f_{ij}^{member}+\mathbf f_i^{soil}-\mathbf f_i^{load
 
 ## 6. 真实工程数据导入合同
 
-新增 `app.services.m3_project_import`，接收项目清单、冻结的 M3 物理研究包及原始资料字节。
+新增 `app.services.m3_project_import`，接收项目清单、冻结的 M3 物理研究包及原始资料字节。并在 M3 路由中开放：
+ 
+- `GET /api/agents/m3/project-import/schema`：读取导入清单合同；
+- `POST /api/agents/m3/project-import/validate`：由设计人员上传清单、M3研究包和原始资料文件，返回来源身份校核回执。
+ 
+接口限制：清单最大1 MB，M3研究包最大8 MB，单份原始资料最大20 MB，原始资料合计最大80 MB。设计人员及以上角色可以执行导入校核；查看权限不等于工程参数确认权限。
 
 清单字段包括：
 
@@ -100,6 +105,8 @@ $$\mathbf r_i=\sum_j\mathbf f_{ij}^{member}+\mathbf f_i^{soil}-\mathbf f_i^{load
 - 节点合力、合矩和构件内力装配审计；
 - 项目资料字节篡改、研究包摘要不匹配、围护面缺项、阶段不一致、土层重叠和危险文件名阻断。
 
+本轮 CI 验收：M3 专项测试31项通过，后端完整回归188项通过，前端24个测试文件/92项通过，TypeScript 编译和 Vite 生产构建通过。
+ 
 所有研究候选继续保持 `engineeringQualified=false`、`formalConstructionIssue=false`。本轮不解除正式设计发行门禁。
 
 ## 8. 仍需真实工程资料闭合的内容
