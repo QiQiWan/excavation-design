@@ -1,0 +1,54 @@
+name: PitGuard current source validation
+
+on:
+  push:
+    branches:
+      - main
+      - "r01/**"
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v5
+      - name: Install backend test dependencies
+        run: uv sync --project services/api --extra dev --locked
+      - name: Verify current version contract
+        run: uv run --project services/api python scripts/verify_current_version_contract.py
+      - name: Compile backend
+        run: uv run --project services/api python -m compileall -q services/api/app
+      - name: Run backend regression tests
+        env:
+          PYTHONPATH: services/api
+        run: uv run --project services/api python -m pytest -q verification/tests
+
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+      - name: Install frontend dependencies
+        working-directory: apps/web
+        run: npm ci
+      - name: Run frontend tests
+        working-directory: apps/web
+        run: npm test
+      - name: Build frontend
+        working-directory: apps/web
+        run: npm run build

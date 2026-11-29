@@ -1,5 +1,7 @@
-"""Agent responsibilities are logical roles; only A5/A6 are executable in V3.88.1."""
+"""Current Agent catalog; research pilots are not formal design approvals."""
 from __future__ import annotations
+
+from app.version import SOFTWARE_VERSION
 
 AGENTS = (
     ('A1','资料与参数','document_parameters','planned'),
@@ -36,10 +38,14 @@ M3_REFERENCE_TOOLS = (
 
 
 def catalog()->dict:
-    return {'schemaVersion':'pitguard.agents/1','softwareVersion':'3.89.7',
+    return {'schemaVersion':'pitguard.agents/1','softwareVersion':SOFTWARE_VERSION,
             'roles':[{'id':n,'name':name,'capability':cap,'implementation':stage}
                      for n,name,cap,stage in AGENTS],
-            'tools':list(TOOLS),'m3ReferenceTools':list(M3_REFERENCE_TOOLS), 'formalConstructionIssue':False,
+            'tools':list(TOOLS),'m3ReferenceTools':list(M3_REFERENCE_TOOLS),
+            'formalConstructionIssue':False,
             'pilotScope':'single_row_pile_one_strut_plus_durable_m3_physical_reference',
-            'limitations':['A5/A6支持逐条规范合同、分项约束与Pareto多轮试算；A1-A4/A7-A8尚未形成自治执行链',
-                           '人工采用仅更改单剖面Agent工作选择，不修改主项目或签发施工图']}
+            'limitations':[
+                'A5/A6仅在单排桩一道内支撑冻结剖面内执行候选试算与工作版选择',
+                'A3/M3仅提供独立空间/物理参考研究，不等于全坑形支护方案自主设计，也不自动采用候选',
+                'A1/A2/A4/A7/A8尚未形成完整自治执行链',
+                '所有Agent均无正式施工图签发权限；候选采用仍需工程师复核']}
