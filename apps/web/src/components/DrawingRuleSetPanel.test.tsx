@@ -16,11 +16,11 @@ describe('DrawingRuleSetPanel', () => {
   beforeEach(() => {
     vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
       const url = String(input);
-      if (url.endsWith('/api/drawing-rules/presets')) return Promise.resolve(new Response(JSON.stringify({ schemaVersion: '1.0', presets: [{ id: 'balanced', name: '平衡型', description: 'default', parameters: {}, objectiveWeights: {}, ruleCount: 1 }, { id: 'compact', name: '紧凑型', parameters: {}, objectiveWeights: {}, ruleCount: 1 }] }), { status: 200 }));
-      if (url.endsWith('/api/projects/p1/drawing-rules')) return Promise.resolve(new Response(JSON.stringify({ ruleSet: rules, validation: { valid: true, errors: [], warnings: [] } }), { status: 200 }));
-      if (url.includes('/drawing-rules/preview')) return Promise.resolve(new Response(JSON.stringify(preview), { status: 200 }));
-      if (url.endsWith('/drawing-rules/optimize')) return Promise.resolve(new Response(JSON.stringify({ projectId: 'p1', baseRuleSetHash: 'abc123', candidateCount: 1, recommendedCandidateId: 'c1', method: 'weighted', boundary: '', candidates: [{ candidateId: 'c1', rank: 1, preset: 'compact', paperSize: 'A1', score: 92.5, metrics: { coverage: 100, readability: 95, constructability: 88, compactness: 80 }, sheetCount: 12, overflowCount: 0, ruleSet: { ...rules, id: 'compact', name: '紧凑型', preset: 'compact' }, planSummary: {} }] }), { status: 200 }));
-      return Promise.resolve(new Response('{}', { status: 200 }));
+      if (url.endsWith('/api/drawing-rules/presets')) return Promise.resolve(new Response(JSON.stringify({ schemaVersion: '1.0', presets: [{ id: 'balanced', name: '平衡型', description: 'default', parameters: {}, objectiveWeights: {}, ruleCount: 1 }, { id: 'compact', name: '紧凑型', parameters: {}, objectiveWeights: {}, ruleCount: 1 }] }), { status: 200 , headers: { 'Content-Type': 'application/json' }}));
+      if (url.endsWith('/api/projects/p1/drawing-rules')) return Promise.resolve(new Response(JSON.stringify({ ruleSet: rules, validation: { valid: true, errors: [], warnings: [] } }), { status: 200 , headers: { 'Content-Type': 'application/json' }}));
+      if (url.includes('/drawing-rules/preview')) return Promise.resolve(new Response(JSON.stringify(preview), { status: 200 , headers: { 'Content-Type': 'application/json' }}));
+      if (url.endsWith('/drawing-rules/optimize')) return Promise.resolve(new Response(JSON.stringify({ projectId: 'p1', baseRuleSetHash: 'abc123', candidateCount: 1, recommendedCandidateId: 'c1', method: 'weighted', boundary: '', candidates: [{ candidateId: 'c1', rank: 1, preset: 'compact', paperSize: 'A1', score: 92.5, metrics: { coverage: 100, readability: 95, constructability: 88, compactness: 80 }, sheetCount: 12, overflowCount: 0, ruleSet: { ...rules, id: 'compact', name: '紧凑型', preset: 'compact' }, planSummary: {} }] }), { status: 200 , headers: { 'Content-Type': 'application/json' }}));
+      return Promise.resolve(new Response('{}', { status: 200 , headers: { 'Content-Type': 'application/json' }}));
     }));
   });
   afterEach(() => vi.unstubAllGlobals());

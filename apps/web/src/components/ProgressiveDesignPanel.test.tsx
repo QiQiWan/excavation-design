@@ -33,7 +33,7 @@ const session = {
 };
 
 beforeEach(() => {
-  vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(session), { status: 200 })));
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(session), { status: 200 , headers: { 'Content-Type': 'application/json' }})));
 });
 
 afterEach(() => vi.unstubAllGlobals());
@@ -49,7 +49,7 @@ it('groups progressive decisions by engineering meaning and exposes configuratio
 });
 
 it('uses the bootstrap session without issuing a duplicate initial request', async () => {
-  const fetchMock = vi.fn(async () => new Response(JSON.stringify(session), { status: 200 }));
+  const fetchMock = vi.fn(async () => new Response(JSON.stringify(session), { status: 200 , headers: { 'Content-Type': 'application/json' }}));
   vi.stubGlobal('fetch', fetchMock);
   render(<ProgressiveDesignPanel project={project} runTask={vi.fn(async () => undefined)} initialSession={session} />);
   await waitFor(() => expect(screen.getByText('先确认设计意图，再逐级增加模型复杂度')).toBeInTheDocument());
