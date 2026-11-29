@@ -1,7 +1,14 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import App from './App';
+import { invalidateApiCache } from '../api/client';
+import { afterEach, beforeEach, vi } from 'vitest';
+
+beforeEach(() => {
+  invalidateApiCache();
+});
 
 afterEach(() => {
+  invalidateApiCache();
   vi.unstubAllGlobals();
   window.history.replaceState({}, '', '/');
 });

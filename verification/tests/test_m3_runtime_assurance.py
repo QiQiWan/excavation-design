@@ -20,7 +20,10 @@ from app.agents.m3_runtime import SpatialAgentStore
 from app.agents.store import ConflictError
 from app.main import app
 from app.services.m3_physical_evidence import M3PhysicalStudy, read_physical_bundle
-from app.services.m3_physical_solver import hermite_line_load_local, physical_candidates
+from app.services.m3_physical_solver import (
+    hermite_line_load_local, physical_candidates, solve_contact_newton, solve_physical_candidate,
+)
+from app.services.m3_spatial_frame import Section3D, beam_local_k, element_matrix
 
 
 def _canonical(payload: object) -> bytes:
@@ -140,8 +143,7 @@ def _synthetic_study_payload(*, project_id: str, pressure_kpa: float) -> tuple[d
     return study_payload, source_files
 
 
-def make_physical_bundle(*, project_id: str = "M3-SYNTH-001", pressure_kpa: float = 5.0) -> bytes:
-    payload, sources = _synthetic_study_payload(project_id=project_id, pressure_kpa=pressure_kpa)
+def _bundle_from_payload(payload: dict, sources: dict[str, bytes]) -> bytes:
     study = M3PhysicalStudy.model_validate(payload)
     study_bytes = _canonical(study.model_dump(mode="json", by_alias=True))
     buffer = BytesIO()
@@ -150,6 +152,44 @@ def make_physical_bundle(*, project_id: str = "M3-SYNTH-001", pressure_kpa: floa
         for name, raw in sorted(sources.items()):
             archive.writestr(name, raw)
     return buffer.getvalue()
+
+
+def _add_contact(payload, sources, *, face: int, side: str, top: float, bottom: float,
+                 stiffness: float = 100_000.0, gap: float = 0.0):
+    project_id = payload["frame"]["topology"]["project_id"]
+    record = {
+        "schemaVersion": "pitguard.m3-physical-source/1",
+        "projectId": project_id,
+        "stageId": "S1",
+        "faceIndex": face,
+        "coordinateDatum": "project_local_z_m",
+        "evidenceLevel": "synthetic_benchmark",
+        "methodReference": "Synthetic layered soil contact profile",
+        "kind": "unilateral_soil_contact",
+        "side": side,
+        "zTopM": float(top),
+        "zBottomM": float(bottom),
+        "stiffnessKnM3": float(stiffness),
+        "gapMm": float(gap),
+    }
+    raw = _canonical(record)
+    digest = sha256(raw).hexdigest()
+    sources[f"sources/{digest}.json"] = raw
+    payload["boundary"]["stages"][0]["contacts"].append({
+        "face_index": face,
+        "side": side,
+        "z_top_m": float(top),
+        "z_bottom_m": float(bottom),
+        "stiffness_kn_m3": float(stiffness),
+        "gap_mm": float(gap),
+        "source_sha256": digest,
+        "method_reference": "Synthetic layered soil contact profile",
+    })
+
+
+def make_physical_bundle(*, project_id: str = "M3-SYNTH-001", pressure_kpa: float = 5.0) -> bytes:
+    payload, sources = _synthetic_study_payload(project_id=project_id, pressure_kpa=pressure_kpa)
+    return _bundle_from_payload(payload, sources)
 
 
 def _rewrite_zip(raw: bytes, mutate) -> bytes:
@@ -234,6 +274,27 @@ def test_physical_bundle_rejects_non_monotone_pressure_profile():
         M3PhysicalStudy.model_validate(payload)
 
 
+def test_physical_bundle_accepts_layered_non_overlapping_contact_segments():
+    payload, sources = _synthetic_study_payload(project_id="M3-LAYERED-001", pressure_kpa=5.0)
+    _add_contact(payload, sources, face=0, side="outside", top=0.0, bottom=-5.0, stiffness=80_000.0)
+    _add_contact(payload, sources, face=0, side="outside", top=-5.0, bottom=-13.0, stiffness=160_000.0)
+
+    study, audit = read_physical_bundle(_bundle_from_payload(payload, sources))
+
+    assert len(study.boundary.stages[0].contacts) == 2
+    assert audit["sourceCount"] == 6
+    assert len(audit["verifiedSources"]) == 6
+
+
+def test_physical_bundle_rejects_overlapping_contact_segments():
+    payload, sources = _synthetic_study_payload(project_id="M3-LAYERED-002", pressure_kpa=5.0)
+    _add_contact(payload, sources, face=0, side="outside", top=0.0, bottom=-5.0)
+    _add_contact(payload, sources, face=0, side="outside", top=-4.0, bottom=-13.0)
+
+    with pytest.raises(ValidationError, match="Overlapping soil contact segments"):
+        M3PhysicalStudy.model_validate(payload)
+
+
 def test_geometry_candidates_are_research_only_and_bounded():
     study, audit = read_physical_bundle(make_physical_bundle())
     candidates = physical_candidates(study, optimizer=False)
@@ -253,6 +314,68 @@ def test_hermite_line_load_preserves_resultant_for_constant_and_linear_pressure(
 
     linear = hermite_line_load_local(5.0, [(0.0, 1.0, 10.0, 20.0)], direction)
     assert linear[1] + linear[7] == pytest.approx(75.0, abs=1e-10)
+
+
+def test_spatial_beam_matrix_is_symmetric_and_has_six_rigid_body_modes():
+    section = Section3D(
+        E_kn_m2=30_000_000.0, G_kn_m2=12_000_000.0, area_m2=0.52,
+        Iy_m4=0.018, Iz_m4=0.018, J_m4=0.03, mass_kg_per_m=1300.0,
+    )
+    local = beam_local_k(section, 5.0)
+    assert np.allclose(local, local.T, rtol=0.0, atol=1e-8)
+    scale = float(np.max(np.abs(np.linalg.eigvalsh(local))))
+    assert np.linalg.matrix_rank(local, tol=scale * 1e-10) == 6
+    assert np.linalg.eigvalsh(local).min() >= -scale * 1e-10
+
+
+def test_spatial_element_transform_is_orthonormal_and_truss_is_axial_only():
+    section = Section3D(
+        E_kn_m2=30_000_000.0, G_kn_m2=12_000_000.0, area_m2=0.52,
+        Iy_m4=0.018, Iz_m4=0.018, J_m4=0.03, mass_kg_per_m=1300.0,
+    )
+    p = np.asarray([1.0, 2.0, 3.0])
+    q = np.asarray([4.0, 6.0, 15.0])
+    global_k, transform, local_k, length = element_matrix("beam", p, q, section)
+    rotation = transform[:3, :3]
+    assert np.allclose(rotation @ rotation.T, np.eye(3), atol=1e-12)
+    assert np.linalg.det(rotation) == pytest.approx(1.0, abs=1e-12)
+    assert np.allclose(global_k, global_k.T, atol=1e-7)
+    assert np.allclose(global_k, transform.T @ local_k @ transform, atol=1e-7)
+    assert length == pytest.approx(float(np.linalg.norm(q - p)))
+
+    _, _, truss_local, truss_length = element_matrix("truss", p, q, section)
+    axial = section.E_kn_m2 * section.area_m2 / truss_length
+    assert truss_local[0, 0] == pytest.approx(axial)
+    assert truss_local[0, 6] == pytest.approx(-axial)
+    assert np.linalg.matrix_rank(truss_local, tol=axial * 1e-10) == 1
+
+
+def test_unilateral_contact_solver_enforces_compression_only_complementarity():
+    K = np.eye(2)
+    free = np.asarray([0, 1], dtype=int)
+    spring = (0, 10.0, np.asarray([1.0, 0.0]), 0.0, "a" * 64, "outside")
+
+    compressed, info = solve_contact_newton(K, np.asarray([2.0, 0.0]), free, [spring])
+    assert compressed[0] == pytest.approx(2.0 / 11.0, abs=1e-9)
+    assert info["activeContacts"] == 1
+    assert info["contactInternalForces"][0] == pytest.approx(20.0 / 11.0, abs=1e-9)
+
+    tension, tension_info = solve_contact_newton(K, np.asarray([-2.0, 0.0]), free, [spring])
+    assert tension[0] == pytest.approx(-2.0)
+    assert tension_info["activeContacts"] == 0
+    assert tension_info["contactInternalForces"][0] == pytest.approx(0.0)
+
+    gap_spring = (0, 10.0, np.asarray([1.0, 0.0]), 1.0, "b" * 64, "outside")
+    within_gap, gap_info = solve_contact_newton(K, np.asarray([0.5, 0.0]), free, [gap_spring])
+    assert within_gap[0] == pytest.approx(0.5)
+    assert gap_info["activeContacts"] == 0
+
+
+def test_physical_solver_blocks_a_stage_without_source_bound_soil_contacts():
+    study, _ = read_physical_bundle(make_physical_bundle())
+    candidates = physical_candidates(study, optimizer=False)
+    with pytest.raises(ValueError, match="No source-bound unilateral soil-contact segments"):
+        solve_physical_candidate(study, candidates, candidates[0])
 
 
 def test_m3_store_is_idempotent_and_persists_source_blob(tmp_path):

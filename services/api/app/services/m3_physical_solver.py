@@ -271,6 +271,10 @@ def solve_contact_newton(K,rhs,free,springs,*,warmstart=None,max_iterations=35):
 
 def solve_physical_candidate(study:M3PhysicalStudy,all_candidates:list[dict],candidate:dict):
     frame=study.frame
+    physical_stages={s.stage_id:s for s in study.boundary.stages}
+    missing=[stage.id for stage in frame.stages if not physical_stages[stage.id].contacts]
+    if missing:
+        raise ValueError('No source-bound unilateral soil-contact segments were supplied for stages: '+','.join(missing))
     graph,face_xy,levels,wall_segments,wall_node_ids=_augment_wall_graph(study,all_candidates,candidate)
     graph.nodes=np.asarray(graph.nodes)
     face_geom=_face_geometry(frame,face_xy)
@@ -298,6 +302,8 @@ def solve_physical_candidate(study:M3PhysicalStudy,all_candidates:list[dict],can
         load,pressure_refs,load_audit=_load_wall_pressures(frame,physical,graph,face_geom,wall_segments)
         rhs=load+offset
         springs=_contact_springs(physical,graph,face_geom,wall_node_ids,levels)
+        if not springs:
+            raise ValueError('No source-bound unilateral soil-contact segments were supplied for this physical stage')
         displacement,solve_info=solve_contact_newton(K,rhs,free,springs,warmstart=previous)
         soil_force=solve_info['contactInternalForces']
         residual=K@displacement+soil_force-rhs
