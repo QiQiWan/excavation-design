@@ -271,6 +271,10 @@ def solve_contact_newton(K,rhs,free,springs,*,warmstart=None,max_iterations=35):
 
 def solve_physical_candidate(study:M3PhysicalStudy,all_candidates:list[dict],candidate:dict):
     frame=study.frame
+    physical_stages={s.stage_id:s for s in study.boundary.stages}
+    missing=[stage.id for stage in frame.stages if not physical_stages[stage.id].contacts]
+    if missing:
+        raise ValueError('No source-bound unilateral soil-contact segments were supplied for stages: '+','.join(missing))
     graph,face_xy,levels,wall_segments,wall_node_ids=_augment_wall_graph(study,all_candidates,candidate)
     graph.nodes=np.asarray(graph.nodes)
     face_geom=_face_geometry(frame,face_xy)
