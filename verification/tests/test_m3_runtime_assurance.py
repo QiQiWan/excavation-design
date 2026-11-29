@@ -22,7 +22,7 @@ from app.main import app
 from app.services.m3_physical_evidence import M3PhysicalStudy, read_physical_bundle
 from app.services.m3_project_import import validate_project_import
 from app.services.m3_physical_solver import (
-    hermite_line_load_local, physical_candidates, solve_contact_newton, solve_physical_candidate,
+    ContactSpringSegment, hermite_line_load_local, physical_candidates, solve_contact_newton, solve_physical_candidate,
 )
 from app.services.m3_spatial_frame import Section3D, beam_local_k, element_matrix
 
@@ -190,6 +190,106 @@ def _add_contact(payload, sources, *, face: int, side: str, top: float, bottom: 
 
 def make_physical_bundle(*, project_id: str = "M3-SYNTH-001", pressure_kpa: float = 5.0) -> bytes:
     payload, sources = _synthetic_study_payload(project_id=project_id, pressure_kpa=pressure_kpa)
+    return _bundle_from_payload(payload, sources)
+
+
+def make_staged_contact_bundle() -> bytes:
+    payload, sources = _synthetic_study_payload(project_id="M3-STAGE-001", pressure_kpa=5.0)
+    sources.clear()
+    stages = [
+        ("S1", 3.0, False, 5.0),
+        ("S2", 3.0, True, 5.0),
+        ("S3", 4.0, True, 7.0),
+        ("S4", 4.0, False, 7.0),
+        ("S5", 4.0, True, 7.0),
+    ]
+    frame_stages = []
+    physical_stages = []
+    project_id = payload["frame"]["topology"]["project_id"]
+    for stage_id, depth, struts_installed, pressure in stages:
+        frame_stages.append({
+            "id": stage_id,
+            "excavation_depth_m": depth,
+            "struts_installed": struts_installed,
+            "lateral_soil_spring_kn_per_m2": 0.0,
+            "face_tractions": [
+                {
+                    "face_index": face,
+                    "net_pressure_kpa": 0.0,
+                    "source_sha256": "0" * 64,
+                    "method_reference": "synthetic zero legacy traction",
+                }
+                for face in range(4)
+            ],
+        })
+        profiles = []
+        contacts = []
+        for face in range(4):
+            pressure_record = {
+                "schemaVersion": "pitguard.m3-physical-source/1",
+                "projectId": project_id,
+                "stageId": stage_id,
+                "faceIndex": face,
+                "coordinateDatum": "project_local_z_m",
+                "evidenceLevel": "synthetic_benchmark",
+                "methodReference": "Synthetic staged constant pressure profile",
+                "kind": "net_pressure_profile",
+                "pressureBasis": "external_net_traction_excluding_winkler_reaction",
+                "pressureUnit": "kPa",
+                "samples": [
+                    {"zM": 0.0, "pressureKpa": pressure},
+                    {"zM": -13.0, "pressureKpa": pressure},
+                ],
+            }
+            pressure_raw = _canonical(pressure_record)
+            pressure_sha = sha256(pressure_raw).hexdigest()
+            sources[f"sources/{pressure_sha}.json"] = pressure_raw
+            profiles.append({
+                "pressure_basis": "external_net_traction_excluding_winkler_reaction",
+                "face_index": face,
+                "samples": [
+                    {"z_m": 0.0, "pressure_kpa": pressure},
+                    {"z_m": -13.0, "pressure_kpa": pressure},
+                ],
+                "source_sha256": pressure_sha,
+                "method_reference": "Synthetic staged constant pressure profile",
+            })
+
+            contact_record = {
+                "schemaVersion": "pitguard.m3-physical-source/1",
+                "projectId": project_id,
+                "stageId": stage_id,
+                "faceIndex": face,
+                "coordinateDatum": "project_local_z_m",
+                "evidenceLevel": "synthetic_benchmark",
+                "methodReference": "Synthetic staged inside soil contact",
+                "kind": "unilateral_soil_contact",
+                "side": "inside",
+                "zTopM": -depth,
+                "zBottomM": -13.0,
+                "stiffnessKnM3": 100000.0,
+                "gapMm": 0.0,
+            }
+            contact_raw = _canonical(contact_record)
+            contact_sha = sha256(contact_raw).hexdigest()
+            sources[f"sources/{contact_sha}.json"] = contact_raw
+            contacts.append({
+                "face_index": face,
+                "side": "inside",
+                "z_top_m": -depth,
+                "z_bottom_m": -13.0,
+                "stiffness_kn_m3": 100000.0,
+                "gap_mm": 0.0,
+                "source_sha256": contact_sha,
+                "method_reference": "Synthetic staged inside soil contact",
+            })
+        physical_stages.append({
+            "stage_id": stage_id,
+            "profiles": profiles,
+            "contacts": contacts,
+        })
+    payload["frame"]["stages"] = frame_stages
+    payload["boundary"]["stages"] = physical_stages
     return _bundle_from_payload(payload, sources)
 
 
@@ -462,6 +562,176 @@ def test_geometry_candidates_are_research_only_and_bounded():
     assert all(row["engineeringQualified"] is False for row in candidates)
     assert all(row["requiredEngineeringChecks"] for row in candidates)
     assert audit["engineeringQualified"] is False
+
+
+def test_consistent_line_winkler_tangent_matches_closed_form_matrix():
+    K = np.eye(12)
+    rhs = np.zeros(12)
+    rhs[0] = 30.0
+    rhs[6] = 30.0
+    free = np.asarray([0, 6], dtype=int)
+    segment = ContactSpringSegment(
+        node_start=0,
+        node_end=1,
+        stiffness_kn_m3=10.0,
+        tributary_width_m=2.0,
+        direction=(1.0, 0.0),
+        gap_m=0.0,
+        source_sha256="c" * 64,
+        side="inside",
+        length_m=3.0,
+    )
+
+    displacement, info = solve_contact_newton(K, rhs, free, [segment])
+
+    line_k = 10.0 * 2.0
+    expected_tangent = line_k * 3.0 / 6.0 * np.asarray([[2.0, 1.0], [1.0, 2.0]])
+    actual_tangent = info["contactTangent"][np.ix_(free, free)]
+    expected_displacement = np.linalg.solve(np.eye(2) + expected_tangent, np.asarray([30.0, 30.0]))
+    assert np.allclose(actual_tangent, expected_tangent, atol=1e-10)
+    assert np.allclose(displacement[free], expected_displacement, atol=1e-10)
+    assert np.allclose(info["contactInternalForces"][free], expected_tangent @ expected_displacement, atol=1e-10)
+    assert info["activeContacts"] == 1
+
+
+def test_consistent_soil_spring_mesh_reaction_converges_for_quadratic_wall_displacement():
+    length = 8.0
+    soil_stiffness = 100.0
+    tributary_width = 2.0
+    line_stiffness = soil_stiffness * tributary_width
+    base_displacement = 0.01
+    curvature = 0.02
+    exact_reaction = line_stiffness * length * (base_displacement + curvature / 6.0)
+    errors = []
+
+    for elements in (4, 8, 16):
+        node_count = elements + 1
+        dof_count = node_count * 6
+        free = np.asarray([6 * node for node in range(node_count)], dtype=int)
+        coordinate = np.linspace(0.0, 1.0, node_count)
+        desired = base_displacement + curvature * coordinate * (1.0 - coordinate)
+        stiffness = np.eye(dof_count)
+        foundation_matrix = np.zeros((node_count, node_count))
+        springs = []
+        element_length = length / elements
+        for element in range(elements):
+            local = line_stiffness * element_length / 6.0 * np.asarray([
+                [2.0, 1.0],
+                [1.0, 2.0],
+            ])
+            foundation_matrix[element:element + 2, element:element + 2] += local
+            springs.append(ContactSpringSegment(
+                node_start=element,
+                node_end=element + 1,
+                stiffness_kn_m3=soil_stiffness,
+                tributary_width_m=tributary_width,
+                direction=(1.0, 0.0),
+                gap_m=0.0,
+                source_sha256="d" * 64,
+                side="inside",
+                length_m=element_length,
+            ))
+        rhs = np.zeros(dof_count)
+        rhs[free] = desired + foundation_matrix @ desired
+        warmstart = np.zeros(dof_count)
+        warmstart[free] = desired
+        solved, info = solve_contact_newton(
+            stiffness, rhs, free, springs, warmstart=warmstart
+        )
+        assert np.allclose(solved[free], desired, atol=1e-10)
+        assert np.allclose(
+            info["contactTangent"][np.ix_(free, free)],
+            foundation_matrix,
+            atol=1e-10,
+        )
+        reaction = float(np.sum(info["contactInternalForces"][free]))
+        errors.append(abs(reaction / exact_reaction - 1.0))
+
+    assert errors[1] < errors[0]
+    assert errors[2] < errors[1]
+    assert errors[2] < 0.005
+
+
+def _cantilever_tip_response(elements: int):
+    length = 8.0
+    q0 = 10.0
+    section = Section3D(
+        E_kn_m2=30_000_000.0,
+        G_kn_m2=12_000_000.0,
+        area_m2=0.52,
+        Iy_m4=0.018,
+        Iz_m4=0.02,
+        J_m4=0.03,
+        mass_kg_per_m=1300.0,
+    )
+    node_count = elements + 1
+    dof_count = node_count * 6
+    stiffness = np.zeros((dof_count, dof_count))
+    load = np.zeros(dof_count)
+    for element in range(elements):
+        x0 = length * element / elements
+        x1 = length * (element + 1) / elements
+        p = np.asarray([x0, 0.0, 0.0])
+        q = np.asarray([x1, 0.0, 0.0])
+        global_k, transform, _, element_length = element_matrix("beam", p, q, section)
+        dofs = np.r_[np.arange(6 * element, 6 * element + 6),
+                     np.arange(6 * (element + 1), 6 * (element + 1) + 6)]
+        stiffness[np.ix_(dofs, dofs)] += global_k
+        qa = q0 * (1.0 - x0 / length) ** 2
+        qb = q0 * (1.0 - x1 / length) ** 2
+        local_load = hermite_line_load_local(
+            element_length, [(0.0, 1.0, qa, qb)], np.asarray([0.0, 1.0, 0.0])
+        )
+        load[dofs] += transform.T @ local_load
+    free = np.arange(6, dof_count, dtype=int)
+    displacement = np.zeros(dof_count)
+    displacement[free] = np.linalg.solve(
+        stiffness[np.ix_(free, free)], load[free]
+    )
+    tip = 6 * elements
+    return float(displacement[tip + 1]), float(displacement[tip + 5])
+
+
+def test_cantilever_linear_pressure_mesh_converges_to_closed_form_solution():
+    length = 8.0
+    q0 = 10.0
+    EIz = 30_000_000.0 * 0.02
+    exact_tip_displacement = q0 * length**4 / (72.0 * EIz)
+    exact_tip_rotation = q0 * length**3 / (60.0 * EIz)
+    responses = [_cantilever_tip_response(n) for n in (4, 8, 16)]
+    errors = [
+        max(
+            abs(value[0] / exact_tip_displacement - 1.0),
+            abs(value[1] / exact_tip_rotation - 1.0),
+        )
+        for value in responses
+    ]
+    assert errors[1] < errors[0]
+    assert errors[2] < errors[1]
+    assert errors[2] < 0.01
+
+
+def test_m3_staged_support_install_remove_and_reinstall_is_stress_free():
+    study, _ = read_physical_bundle(make_staged_contact_bundle())
+    candidates = physical_candidates(study, optimizer=False)
+    result = solve_physical_candidate(study, candidates, candidates[0])
+
+    assert result["engineeringQualified"] is False
+    assert result["formalConstructionIssue"] is False
+    stages = {row["stageId"]: row for row in result["stages"]}
+    assert stages["S1"]["supportStateAudit"]["activeStrutCount"] == 0
+    assert stages["S2"]["supportStateAudit"]["newlyInstalledStrutCount"] > 0
+    assert stages["S2"]["supportStateAudit"]["stressFreeInstallationReferenceApplied"] is True
+    assert stages["S2"]["maxBraceAxialKn"] < 1e-3
+    assert stages["S3"]["maxBraceAxialKn"] > 1e-3
+    assert stages["S4"]["supportStateAudit"]["removedStrutCount"] > 0
+    assert stages["S5"]["supportStateAudit"]["newlyInstalledStrutCount"] > 0
+    assert stages["S5"]["maxBraceAxialKn"] < 1e-3
+    for stage in stages.values():
+        audit = stage["nodeEquilibriumAudit"]
+        assert audit["memberAssemblyResidual"] < 1e-4
+        assert audit["worstNodeForceResidualKn"] < 1e-4
+        assert audit["worstNodeMomentResidualKnM"] < 1e-4
 
 
 def test_hermite_line_load_preserves_resultant_for_constant_and_linear_pressure():
