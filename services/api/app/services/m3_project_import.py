@@ -11,7 +11,6 @@ from hashlib import sha256
 from pathlib import PurePosixPath
 from typing import Literal
 import json
-import re
 
 from pydantic import Field, model_validator
 
@@ -190,6 +189,11 @@ def _read_manifest_json(raw: bytes):
     )
 
 
+def parse_project_import_manifest(manifest_bytes: bytes) -> M3ProjectImportManifest:
+    """Parse and validate the source inventory before file upload mapping."""
+    return M3ProjectImportManifest.model_validate(_read_manifest_json(manifest_bytes))
+
+
 def validate_project_import(
     manifest_bytes: bytes,
     study_bundle: bytes,
@@ -200,7 +204,7 @@ def validate_project_import(
     source_documents maps document_id to the exact original file bytes.
     No engineering parameters are derived or silently transferred.
     """
-    manifest = M3ProjectImportManifest.model_validate(_read_manifest_json(manifest_bytes))
+    manifest = parse_project_import_manifest(manifest_bytes)
     study_digest = sha256(study_bundle).hexdigest()
     if study_digest != manifest.study_archive_sha256:
         raise ValueError("M3 study archive SHA256 differs from project import manifest")
