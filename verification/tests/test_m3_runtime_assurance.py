@@ -20,7 +20,10 @@ from app.agents.m3_runtime import SpatialAgentStore
 from app.agents.store import ConflictError
 from app.main import app
 from app.services.m3_physical_evidence import M3PhysicalStudy, read_physical_bundle
-from app.services.m3_physical_solver import (\n    hermite_line_load_local, physical_candidates, solve_contact_newton, solve_physical_candidate,\n)\nfrom app.services.m3_spatial_frame import Section3D, beam_local_k, element_matrix
+from app.services.m3_physical_solver import (
+    hermite_line_load_local, physical_candidates, solve_contact_newton, solve_physical_candidate,
+)
+from app.services.m3_spatial_frame import Section3D, beam_local_k, element_matrix
 
 
 def _canonical(payload: object) -> bytes:
