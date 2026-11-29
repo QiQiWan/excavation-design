@@ -194,6 +194,7 @@ def make_physical_bundle(*, project_id: str = "M3-SYNTH-001", pressure_kpa: floa
 
 def make_staged_contact_bundle() -> bytes:
     payload, sources = _synthetic_study_payload(project_id="M3-STAGE-001", pressure_kpa=5.0)
+    sources.clear()
     stages = [
         ("S1", 3.0, False, 5.0),
         ("S2", 3.0, True, 5.0),
@@ -505,8 +506,8 @@ def _cantilever_tip_response(elements: int):
         dofs = np.r_[np.arange(6 * element, 6 * element + 6),
                      np.arange(6 * (element + 1), 6 * (element + 1) + 6)]
         stiffness[np.ix_(dofs, dofs)] += global_k
-        qa = q0 * (1.0 - x0 / length)
-        qb = q0 * (1.0 - x1 / length)
+        qa = q0 * (1.0 - x0 / length) ** 2
+        qb = q0 * (1.0 - x1 / length) ** 2
         local_load = hermite_line_load_local(
             element_length,
             [(0.0, 1.0, qa, qb)],
@@ -526,8 +527,8 @@ def test_cantilever_linear_pressure_mesh_converges_to_closed_form_solution():
     length = 8.0
     q0 = 10.0
     EIz = 30_000_000.0 * 0.02
-    exact_tip_displacement = q0 * length**4 / (30.0 * EIz)
-    exact_tip_rotation = q0 * length**3 / (24.0 * EIz)
+    exact_tip_displacement = q0 * length**4 / (72.0 * EIz)
+    exact_tip_rotation = q0 * length**3 / (60.0 * EIz)
 
     responses = [_cantilever_tip_response(n) for n in (2, 4, 8)]
     errors = [
