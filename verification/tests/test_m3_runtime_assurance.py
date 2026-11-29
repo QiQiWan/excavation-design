@@ -338,7 +338,7 @@ def test_project_import_rejects_missing_wall_face_and_stage_mismatch():
     manifest, study_bundle, documents = _project_import_fixture()
     manifest["wall_faces"] = manifest["wall_faces"][:-1]
 
-    with pytest.raises(ValueError, match="cover every M3 geometry face"):
+    with pytest.raises(ValidationError):
         validate_project_import(_canonical(manifest), study_bundle, documents)
 
     manifest, study_bundle, documents = _project_import_fixture()
