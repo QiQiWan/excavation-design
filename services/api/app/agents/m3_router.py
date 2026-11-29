@@ -1,8 +1,10 @@
 """Authenticated immutable M3 physical-study Agent endpoints (no adoption)."""
 from __future__ import annotations
 from fastapi import APIRouter, File, HTTPException, Query, Request, Response, UploadFile
+from pydantic import ValidationError
 from app.services.access_control import ROLE_RANK
 from app.services.m3_physical_evidence import MAX_BUNDLE_BYTES, M3PhysicalStudy
+from app.services.m3_project_import import M3ProjectImportManifest, parse_project_import_manifest, validate_project_import
 from app.services.m3_reference_artifacts import make_candidate_work_bundle
 from .store import ConflictError
 from .m3_runtime import SpatialAgentStore, SpatialAgentRuntime
@@ -31,6 +33,67 @@ def m3_physical_schema():
     return {'schema':M3PhysicalStudy.model_json_schema(),
         'purpose':'source_bytes_verified_depth_distributed_reference_only',
         'readOnlyDesign':True,'formalConstructionIssue':False}
+
+@router.get('/project-import/schema')
+def m3_project_import_schema():
+    return {
+        'schema': M3ProjectImportManifest.model_json_schema(),
+        'purpose': 'project_source_inventory_and_identity_validation_only',
+        'parameterDerivationPerformed': False,
+        'engineeringQualified': False,
+        'formalConstructionIssue': False,
+    }
+
+
+@router.post('/project-import/validate')
+async def validate_m3_project_import_endpoint(
+    request: Request,
+    manifest_file: UploadFile = File(...),
+    study_bundle: UploadFile = File(...),
+    source_documents: list[UploadFile] = File(...),
+):
+    identity = _identity(request)
+    if ROLE_RANK.get(identity.role, 0) < ROLE_RANK['designer']:
+        raise HTTPException(403, detail='M3 project evidence import requires designer permission')
+
+    manifest_bytes = await manifest_file.read(1_000_001)
+    if len(manifest_bytes) > 1_000_000:
+        raise HTTPException(413, detail='M3 project import manifest exceeds 1 MB')
+    study_bytes = await study_bundle.read(MAX_BUNDLE_BYTES + 1)
+    if len(study_bytes) > MAX_BUNDLE_BYTES:
+        raise HTTPException(413, detail='M3 physical study bundle exceeds size limit')
+
+    try:
+        manifest = parse_project_import_manifest(manifest_bytes)
+        if len(source_documents) != len(manifest.source_documents):
+            raise ValueError('Uploaded source document count differs from manifest inventory')
+        uploaded_by_name = {}
+        total_document_bytes = 0
+        for upload in source_documents:
+            if not upload.filename or upload.filename in uploaded_by_name:
+                raise ValueError('Uploaded project source file names must be present and unique')
+            raw = await upload.read(20_000_001)
+            if len(raw) > 20_000_000:
+                raise HTTPException(413, detail='A project source document exceeds 20 MB')
+            total_document_bytes += len(raw)
+            if total_document_bytes > 80_000_000:
+                raise HTTPException(413, detail='Project source documents exceed 80 MB total')
+            uploaded_by_name[upload.filename] = raw
+
+        expected_names = {item.file_name for item in manifest.source_documents}
+        if set(uploaded_by_name) != expected_names:
+            raise ValueError('Uploaded file names differ from the manifest source inventory')
+        source_bytes = {
+            item.document_id: uploaded_by_name[item.file_name]
+            for item in manifest.source_documents
+        }
+        _, receipt = validate_project_import(manifest_bytes, study_bytes, source_bytes)
+        return receipt
+    except ValidationError as exc:
+        raise HTTPException(422, detail=exc.errors()) from exc
+    except (ValueError, TypeError, KeyError) as exc:
+        raise HTTPException(422, detail=str(exc)) from exc
+
 
 
 @router.post('/runs',status_code=201)
